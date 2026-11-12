@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Wallie's Wardens: one Mochi per Firstmate worker, plus one (blue, first) for the main Firstmate session, in a Herdr pane (a strip on top of the Firstmate tab, or a popup).
+"""Wallie's Wardens: one Mochi per Firstmate worker, plus one (blue, first) for the main Firstmate session and one (magenta) per second mate, in a Herdr pane (a strip on top of the Firstmate tab, or a popup).
 
 A view of a Firstmate home; its one write, an answered card, is described below. The main session's mood is the agent_status of the Herdr pane whose cwd is the home
 (`herdr pane list`, once per poll). Per worker it reads only state/<id>.meta, the tail of
@@ -114,8 +114,10 @@ PROJECT_PALS = [  # eight project colours: ginger, grey, charcoal (yellow eyes),
  dict(B="#ff8fa3", d="#e06a86", W="#ffe3d6", A="#e06a86", w="#c0caf5", b="#e06a86")]
 
 MAIN_PAL = dict(B="#7aa2f7", d="#5878c8", W="#e6efff", A="#5878c8", w="#c0caf5", b="#5878c8", L="#ff9e64")  # the main session: blue, an orange collar shows on it
-PALS = PROJECT_PALS + [MAIN_PAL]  # index len(PROJECT_PALS) is the main session's; colour_of never picks it
+SECOND_PAL = dict(B="#d36ac2", d="#a84a9a", W="#fbe6f7", A="#a84a9a", w="#c0caf5", b="#a84a9a", L="#7dcfff")  # a second mate: magenta, a cyan collar shows on it
+PALS = PROJECT_PALS + [MAIN_PAL, SECOND_PAL]  # indexes len(PROJECT_PALS) and the next are the main session's and a second mate's; colour_of never picks them
 MAIN = len(PROJECT_PALS)
+SECOND = MAIN + 1
 
 def colour_of(project):  # stable across runs (crc32, not hash()); collisions accepted for now per the captain
     return zlib.crc32(project.encode()) % len(PROJECT_PALS)
@@ -257,6 +259,7 @@ def read_worker(state_dir, wid, now):
     status_path = os.path.join(state_dir, wid + ".status")
     st, text, at, key = status_state(tail(status_path))
     kind = meta.get("kind", "ship")
+    if kind == "secondmate": return read_secondmate(wid, meta, st, text, at, key, mtime(status_path), now)
     last_active = max(mtime(status_path), mtime(os.path.join(state_dir, wid + ".turn-ended")))
     fed_at = mtime(os.path.join(state_dir, wid + ".inbox", "handled"))  # dir mtime moves when a message is handled
     spawn = meta.get("spawn_gen", "")[1:].split(".")[0]
@@ -287,6 +290,19 @@ def read_worker(state_dir, wid, now):
     return dict(id=wid, project=project, kind=kind, mood=mood, bubble=bubble, sub=sub, born=born,
                 age=age(now - born), hunger=hunger, hn=hn, ws=meta.get("herdr_workspace_id"), tab=meta.get("herdr_tab_id"),
                 pane=meta.get("herdr_pane_id"), decision=dec, held=held)
+
+def read_secondmate(wid, meta, st, text, at, key, last_active, now):
+    """A second mate (kind=secondmate): one fixed warden, labelled by its id. Only an open needs-decision or blocked line moves it (calling, sick, with a card);
+    otherwise it dozes calmly, as a quiet second mate is healthy. Local data only: no crew, PR or report of its own is read."""
+    dec, mood, bubble, sub, hunger, hn = None, "asleep", "", "idle", None, "second mate"
+    if st in ("needs-decision", "blocked"):
+        dec = dict(kind=st, text=text, waiting=age(max(0, now - (at or last_active))), at=at or last_active, stamp=at, key=key, report="", pr="", title="", hold="")
+        mood, bubble, sub = ("calling", "your call!", "") if st == "needs-decision" else ("sick", "", "blocked")
+        waited = now - (at or last_active)
+        hunger, hn = max(0, 5 - int(max(0, waited) // HUNGER_STEP)), "waiting " + age(max(0, waited))
+    return dict(id=wid, project=wid, task=meta.get("remote_host", "") or "second mate", kind="secondmate", mate=True, mood=mood, bubble=bubble, sub=sub, born=0, age="2nd mate",
+                hunger=hunger, hn=hn, acc="collar", colour=SECOND, ws=meta.get("herdr_workspace_id"), tab=meta.get("herdr_tab_id"),
+                pane=meta.get("herdr_pane_id"), decision=dec, held=False)
 
 CREW = re.compile(r"state: (\S+) · source: (\S+)(?: · (.*))?")
 STEP = re.compile(r"validating \(([^)]+)\)")
@@ -371,7 +387,9 @@ class Ledger:
     def reset(self): self.off, self.projects, self.merged, self.keys, self.events = 0, {}, [], set(), []  # merged: dicts of task, ts, project; events: the log's (ts, task, what)
 
     def meta_project(self, task):
-        try: return os.path.basename(read_meta(os.path.join(self.state, task + ".meta")).get("project", "").rstrip("/")) or None
+        try:
+            meta = read_meta(os.path.join(self.state, task + ".meta"))
+            return None if meta.get("kind") == "secondmate" else os.path.basename(meta.get("project", "").rstrip("/")) or None  # a second mate's project is its remote home, not a project
         except OSError: return None
 
     def project(self, task): return self.projects.get(task) or self.meta_project(task) or self.listed_project(task)
@@ -479,11 +497,12 @@ class Pet:
     def poll(self, now):
         try: ids = sorted(e.name[:-5] for e in os.scandir(self.state) if e.name.endswith(".meta"))
         except OSError: ids = []
-        workers = []
+        workers, mates = [], []
         for wid in ids:
             try: w = read_worker(self.state, wid, now)
             except OSError: continue  # removed between scandir and read
-            if not w["held"]: workers.append(w)  # a captain-held worker is parked: out of the strip, its totals and its cards
+            if w.get("mate"): mates.append(w)  # a second mate: its own fixed look, no accessory, party or crew-state read
+            elif not w["held"]: workers.append(w)  # a captain-held worker is parked: out of the strip, its totals and its cards
         workers.sort(key=lambda w: (w["born"], w["id"]))
         live = {w["id"]: w["project"] for w in workers}
         for wid in [k for k in self.accs if k not in live]: del self.accs[wid]
@@ -504,7 +523,7 @@ class Pet:
         self.landed = len(self.trophies if not self.week else trophies_today(self.ledger.merged, now))  # the title's "N landed today", whichever span the trophies show
         if self.logged != (self.ledger.off, datetime.date.fromtimestamp(now)):  # rebuilt only when the ledger grows or the day turns
             self.log, self.logged = captains_log(self.ledger, now), (self.ledger.off, datetime.date.fromtimestamp(now))
-        return self.main_mochi(now) + workers
+        return self.main_mochi(now) + mates + workers
 
     def main_mochi(self, now):  # the Firstmate session's own pane, if Herdr has one; any Herdr trouble means none
         if not self.list_panes: return []
@@ -536,7 +555,7 @@ def hearts(n): return c(HEART, "●" * n) + c(DIM, "○" * (5 - n))  # ● is so
 def cell(i, w, tick=None):  # tick None: the still frame
     n = f"{i} "  # one column of each line stays free between cells
     proj = c(KEY, str(i), True) + " " + c(FG, clip(w["project"], CW - 1 - len(n)), True)
-    name, tag = short_task(w["id"], w["project"]), w.get("decision") and w["decision"]["kind"] == "needs-decision" and w["decision"]["text"]
+    name, tag = w.get("task") or short_task(w["id"], w["project"]), w.get("decision") and w["decision"]["kind"] == "needs-decision" and w["decision"]["text"]
     if tag:  # a calling Mochi says what the call is about: "task · tag" on the second label line
         name = clip(name, 8)
         task = c(SUB, name) + c(HEAD, clip(" · " + tag, CW - 1 - len(name)))
@@ -639,7 +658,7 @@ def decision_card(x, w):  # x: a worker that needs the captain -> 3 lines: the a
     d = x["decision"]
     act, col = ACTION[d["kind"]]
     lead = " " + c(col, "●") + " " + c(col, act.ljust(7), True) + " " + c(FG, x["project"], True) + c(DIM, " · ")
-    head = lead + c(FG, clip(d.get("title") or short_task(x["id"], x["project"]), max(1, w - 1 - vis(lead))))
+    head = lead + c(FG, clip(d.get("title") or x.get("task") or short_task(x["id"], x["project"]), max(1, w - 1 - vis(lead))))
     n = re.search(r"/pull/(\d+)", d["pr"])
     ref = f"PR #{n[1]}" if n else "PR" if d["pr"] else ""
     text = re.sub(r"\bPR (PR #\d+)", r"\1", PULL.sub(lambda m: "PR #" + m[1], d["text"] or ""))  # a raw PR URL reads as "PR #n"
@@ -792,7 +811,7 @@ class Answer:
         return lines + body[:max(0, room - len(lines) - 1)] + ["   " + act]
 
 def crew(workers, landed):  # -> the title's parts, most important first: who is aboard, how many need the captain, how many landed today (Herdr's pane label already names the pet)
-    n, d = sum(not x.get("main") for x in workers), len(decisions_of(workers))
+    n, d = sum(not (x.get("main") or x.get("mate")) for x in workers), len(decisions_of(workers))
     return [c(FG, f"⚓ {n} aboard", True), d and c(HEAD, f"{d} need{'s' * (d == 1)} you", True), landed and c(GOLD, f"{landed} landed today", True)]
 
 def panel(workers, rows, w=W, keys=(), landed=0, foot=None, col=None):

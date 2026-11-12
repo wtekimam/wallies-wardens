@@ -1080,6 +1080,74 @@ class MainMochi(unittest.TestCase):
         self.assertNotIn("t7", "\n".join(out))
         self.assertEqual(len(out), pet.strip_rows(9))
 
+class SecondMate(unittest.TestCase):
+    def setUp(self): self.h = Home()
+    def tearDown(self): self.h.tmp.cleanup()
+
+    def mate(self, wid="mini", lines=(), host="mac-mini", active=NOW - 60):
+        with open(os.path.join(self.h.state, wid + ".meta"), "w") as f:
+            f.write(f"window=remote:{wid}\nproject=/Users/x/firstmate-remote\nkind=secondmate\nmode=secondmate\nremote_host={host}\n")
+        if lines:
+            st = os.path.join(self.h.state, wid + ".status")
+            with open(st, "w") as f: f.write("".join(l + "\n" for l in lines))
+            os.utime(st, (active, active))
+        return self.h.read(wid)
+
+    def test_labelled_by_id_with_a_fixed_look(self):
+        w = self.mate(lines=[f"working [at={NOW}]: building a remote thing"])
+        self.assertEqual((w["id"], w["project"], w["colour"], w["acc"], w["kind"]), ("mini", "mini", pet.SECOND, "collar", "secondmate"))
+        self.assertNotIn(pet.SECOND, {pet.colour_of(p) for p in ("demo", "firstmate-remote", "x", "y")})
+        self.assertNotIn(pet.PALS[pet.SECOND]["B"], [p["B"] for p in pet.PROJECT_PALS + [pet.MAIN_PAL]])
+        self.assertNotEqual(pet.PALS[pet.SECOND]["L"], pet.PALS[pet.SECOND]["B"])  # the collar shows on the body
+
+    def test_quiet_or_working_is_a_calm_doze(self):
+        for lines in ([], [f"working [at={NOW - 7200}]: building"], [f"done [at={NOW}]: PR https://x/pull/1"], [f"failed [at={NOW}]: no"]):
+            w = self.mate(lines=lines, active=NOW - 7200)
+            self.assertEqual((w["mood"], w["bubble"], w["sub"], w["decision"]), ("asleep", "", "idle", None))
+            self.assertNotIn("silent", w["sub"])
+            self.assertNotIn(w["sub"], ("building", "investigating"))
+
+    def test_open_decision_calls_and_blocker_sickens(self):
+        w = self.mate(lines=[f"needs-decision [key=k] [at={NOW - 120}]: A or B"])
+        self.assertEqual((w["mood"], w["bubble"], w["decision"]["kind"], w["decision"]["key"]), ("calling", "your call!", "needs-decision", "k"))
+        self.assertEqual(w["hunger"], 5)
+        w = self.mate(lines=[f"blocked [at={NOW}]: no disk"])
+        self.assertEqual((w["mood"], w["decision"]["kind"]), ("sick", "blocked"))
+        w = self.mate(lines=[f"needs-decision [key=k] [at={NOW}]: A or B", f"resolved [key=k] [at={NOW}]: A"])
+        self.assertEqual((w["mood"], w["decision"]), ("asleep", None))
+
+    def test_order_main_then_second_mates_then_workers(self):
+        self.h.worker("demo-a", lines=[f"working [at={NOW}]: go"], born=NOW - 900)
+        self.mate("mini"); self.mate("alpha")
+        panes = [dict(pane_id="w1:p1", cwd=self.h.root, agent_status="working", workspace_id="w1", tab_id="w1:t1")]
+        p = pet.Pet(self.h.root, lambda: panes)
+        ws = p.poll(NOW)
+        self.assertEqual([w["id"] for w in ws], ["firstmate", "alpha", "mini", "demo-a"])
+        self.assertEqual(p.accs, {"demo-a": "collar"})  # a second mate takes no accessory from the project cycle
+        self.assertIn("1 aboard", pet.TAG.sub("", pet.render_strip(ws, [])[0]))  # only workers are aboard
+
+    def test_no_party_no_crew_no_trophy_attribution(self):
+        self.mate("mini")
+        asked = []
+        class Spy:
+            def __call__(self, wid, now): asked.append(wid)
+            def forget(self, live): pass
+        p = pet.Pet(self.h.root, crew=Spy())
+        p.poll(NOW)
+        with open(os.path.join(self.h.state, "fleet-ledger.jsonl"), "w") as f:
+            f.write(json.dumps(dict(task="mini", event="task.merged", ts=NOW + 1, pr="https://github.com/o/r/pull/3")) + "\n")
+        ws = p.poll(NOW + 2)
+        self.assertEqual((asked, ws[0]["mood"]), ([], "asleep"))
+        self.assertIsNone(p.trophies[0][0])  # not credited to firstmate-remote
+
+    def test_card_and_cell_text(self):
+        w = self.mate(lines=[f"needs-decision [at={NOW}]: A or B"])
+        card = [pet.TAG.sub("", l) for l in pet.decision_card(w, 80)]
+        self.assertIn("decide", card[0]); self.assertIn("mini", card[0]); self.assertNotIn("firstmate-remote", card[0])
+        out = "\n".join(pet.TAG.sub("", l) for l in pet.render([w, self.mate("quiet", host="")], []))
+        self.assertIn("1 mini", out); self.assertIn("mac-mini", out); self.assertIn("2 quiet", out); self.assertNotIn("firstmate-remote", out)
+        self.assertTrue(all(pet.vis(l) == pet.W for l in pet.render([w], [])))
+
 class Strip(unittest.TestCase):
     def setUp(self): self.h = Home()
     def tearDown(self): self.h.tmp.cleanup()
