@@ -1148,6 +1148,79 @@ class SecondMate(unittest.TestCase):
         self.assertIn("1 mini", out); self.assertIn("mac-mini", out); self.assertIn("2 quiet", out); self.assertNotIn("firstmate-remote", out)
         self.assertTrue(all(pet.vis(l) == pet.W for l in pet.render([w], [])))
 
+class MateFold(unittest.TestCase):  # slice A: a second mate's whole routed log, folded per key like Firstmate's own fold
+    def setUp(self): self.h = SecondMate("test_open_decision_calls_and_blocker_sickens"); self.h.setUp(); self.m = self.h.mate
+    def tearDown(self): self.h.tearDown()
+
+    def test_a_decision_older_than_8kb_and_an_unrelated_later_done_stay_open(self):
+        pad = [f"working [at={NOW - 5000 + i}]: " + "x" * 200 for i in range(60)]  # about 12 KB of later chatter
+        lines = [f"needs-decision [key=weko-prototype] [at={NOW - 9000}]: A or B"] + pad + [f"done [at={NOW - 10}]: weko-proposal-review-r1 landed"]
+        w = self.m(lines=lines)
+        self.assertGreater(sum(len(l) + 1 for l in lines[1:]), 8192)
+        self.assertEqual((w["mood"], w["decision"]["key"], w["decision"]["kind"], w["bubble"]), ("calling", "weko-prototype", "needs-decision", "your call!"))
+
+    def test_resolved_closes_only_its_key_and_a_bare_line_is_default(self):
+        w = self.m(lines=[f"needs-decision [key=a] [at={NOW - 50}]: A?", f"blocked [at={NOW - 40}]: no disk", f"needs-decision [key=b] [at={NOW - 30}]: B?",
+                          f"resolved [key=a] [at={NOW - 20}]: A", f"done [at={NOW - 10}]: other work"])
+        self.assertEqual([(d["kind"], d["key"]) for d in sorted(w["decisions"], key=lambda d: d["at"])], [("blocked", ""), ("needs-decision", "b")])
+        self.assertEqual((w["mood"], w["bubble"]), ("calling", "2 need you!"))
+        w = self.m(lines=[f"blocked [at={NOW}]: no disk", f"resolved [at={NOW}]: cleared"])  # a bare resolved closes the bare blocker
+        self.assertEqual((w["mood"], w["decisions"]), ("asleep", []))
+        w = self.m(lines=[f"blocked [at={NOW - 5}]: no disk", f"resolved [key=other] [at={NOW}]: not it"])
+        self.assertEqual((w["mood"], len(w["decisions"])), ("sick", 1))
+
+    def test_asked_again_is_one_card_and_a_terminal_event_never_closes_a_key(self):
+        w = self.m(lines=[f"needs-decision [key=a] [at={NOW - 90}]: first", f"needs-decision [key=a] [at={NOW - 30}]: again", f"failed [at={NOW}]: other", f"paused [key=a] [at={NOW}]: x"])
+        self.assertEqual([(d["key"], d["text"]) for d in w["decisions"]], [("a", "again")])
+
+    def test_unbracketed_corr_token_and_note_head_key(self):
+        c = "0123456789abcdef"
+        w = self.m(lines=[f"needs-decision corr={c} [key=texte-du-mur] [at={NOW - 9}]: pick corr={c} a wall", f"needs-decision: [key=nh] [at={NOW}] note-head key", "note: ignored"])
+        self.assertEqual([(d["key"], d["text"]) for d in w["decisions"]], [("texte-du-mur", "pick a wall"), ("nh", "[at=%d] note-head key" % NOW)])
+        w = self.m(lines=[f"needs-decision [key=k] [at={NOW - 9}]: A?", f"resolved corr={c} [key=k] [at={NOW}]: A"])
+        self.assertEqual(w["decisions"], [])
+        self.assertNotIn("corr=", " ".join(d["text"] for d in self.m(lines=[f"needs-decision [corr={c}] [key=z]: hello [corr={c}]"])["decisions"]))
+
+    def test_malformed_key_is_skipped_not_made_default(self):
+        w = self.m(lines=["needs-decision [key=bad!]: x", "needs-decision [key=a/b]: y"])
+        self.assertEqual(w["decisions"], [])
+
+    def test_captain_hold_relays_count_on_hold_and_sit_last(self):
+        w = self.m("personal", lines=[f"needs-decision [key=captain-hold-garmin-1] [at={NOW - 500}]: pick a rule", f"needs-decision [key=captain-hold-garmin-2] [at={NOW - 400}]: another rule"])
+        self.assertEqual((w["mood"], w["bubble"], w["sub"], w["holds"], w["decision"], w["hunger"]), ("asleep", "", "2 on hold", 2, None, None))
+        both = self.m("mixed", lines=[f"needs-decision [key=captain-hold-x] [at={NOW - 900}]: rule", f"needs-decision [key=real] [at={NOW - 10}]: A or B"])
+        self.assertEqual((both["mood"], both["bubble"], both["holds"], both["decision"]["key"]), ("calling", "your call!", 1, "real"))
+        cards = pet.decisions_of([w, both])
+        self.assertEqual([c["decision"]["kind"] for c in cards], ["needs-decision", "hold", "hold", "hold"])
+        self.assertEqual(cards[0]["decision"]["key"], "real")
+        text = "\n".join(pet.TAG.sub("", l) for l in pet.decision_room(cards, 11, 78))
+        self.assertIn("decide  mixed", text); self.assertIn("on hold personal", text)
+
+    def test_one_card_per_open_key_tagged_with_the_mate(self):
+        w = self.m(lines=[f"needs-decision [key=k1] [at={NOW - 300}]: first?", f"blocked [key=k2] [at={NOW - 100}]: second"])
+        cards = pet.decisions_of([w])
+        self.assertEqual([c["decision"]["key"] for c in cards], ["k1", "k2"])
+        card = [pet.TAG.sub("", l) for l in pet.decision_card(cards[1], 80)]
+        self.assertIn("unblock", card[0]); self.assertIn("mini", card[0]); self.assertIn("k2", card[0])
+        self.assertEqual(len({pet.ident(c) for c in cards}), 2)
+        self.assertIn("2 need you", pet.TAG.sub("", pet.render([w], [])[0]))
+
+    def test_whole_file_is_read_again_only_when_it_changes(self):
+        path = os.path.join(self.h.h.state, "mini.status")
+        self.m(lines=[f"needs-decision [key=a] [at={NOW}]: A?"])
+        before = pet.mate_fold.cache_info()
+        self.h.h.read("mini"); self.h.h.read("mini")
+        after = pet.mate_fold.cache_info()
+        self.assertEqual((after.misses, after.hits), (before.misses, before.hits + 2))
+        with open(path, "a") as f: f.write(f"resolved [key=a] [at={NOW + 1}]: A\n")
+        self.assertEqual(self.h.h.read("mini")["decisions"], [])
+        self.assertEqual(pet.mate_fold.cache_info().misses, after.misses + 1)
+
+    def test_remote_text_cannot_carry_escapes_or_markup(self):
+        w = self.m(lines=["needs-decision [key=k]: hi \x1b]8;;http://evil\x07 {>http://evil.example/x} {#ff0000}red{/}"])
+        t = w["decisions"][0]["text"]
+        self.assertNotRegex(t, r"[\x00-\x1f{}]")
+
 class Strip(unittest.TestCase):
     def setUp(self): self.h = Home()
     def tearDown(self): self.h.tmp.cleanup()

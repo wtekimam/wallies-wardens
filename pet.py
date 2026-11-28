@@ -8,15 +8,16 @@ What needs the captain (a worker's newest unresolved needs-decision or blocked l
 its title and hold come from data/backlog.md, its report is data/<id>/report.md when that exists, its PR the meta file's pr=.
 Trophies and the captain's log (one entry a day, from templates) come from state/fleet-ledger.jsonl (read by byte offset, only new lines each poll).
 Every PR shown is an OSC 8 hyperlink to its URL; Herdr opens it on Ctrl-click.
+A second mate's open decisions come from the whole of its routed status log, folded per key like Firstmate's own fold. With a remote_host it also reads, once a minute in the background, the mate's published state/home-summary.json through the home's own `bin/fm-on.sh <id> fm-remote-file.sh get` (PET_REMOTE=0 turns that off), to show its crew.
 It never writes under the Firstmate home itself. Its one write: in the needs-you view the captain can answer a card, and after a confirming key
 that answer goes to the captain's inbox through the home's own `bin/fm-inbox.sh note`, the same path as a note to Firstmate.
-The one other Firstmate script it runs is the read-only `bin/fm-crew-state.sh <id>`, in the background, to tell a worker whose no-mistakes review pipeline is its current step.
+The other Firstmate scripts it runs are the read-only `bin/fm-crew-state.sh <id>`, in the background, to tell a worker whose no-mistakes review pipeline is its current step, and that `bin/fm-on.sh` summary read.
 
   python3 pet.py            live pane: read status every 3s, animate about twice a second, redraw only changed lines
   python3 pet.py --once     print one frame to stdout and exit (--once --strip: the strip's frame)
   python3 pet.py --pin      open the pet as a strip on top of the Firstmate tab unless one is open (startup hook)
 
-PET_ANIMATE=0 (environment, or a line in the plugin config file) keeps the Mochis still.
+PET_ANIMATE=0 (environment, or a line in the plugin config file) keeps the Mochis still. PET_REMOTE=0 makes no remote read at all.
 """
 import datetime, functools, hashlib, json, math, os, re, sys, threading, time, unicodedata, zlib
 
@@ -28,6 +29,10 @@ ANIM = 0.5               # seconds between animation frames (status files are st
 SHOWN = 8                # creatures on screen; the rest become "+N more"
 CREW_TTL = 15            # seconds a crew-state answer is used before it is asked again
 CREW_TIMEOUT = 10        # seconds one bin/fm-crew-state.sh may take before it counts as failed
+REMOTE_POLL = 60         # seconds between reads of a remote second mate's published summary
+REMOTE_TIMEOUT = 10      # seconds one such read may take before it counts as failed
+REMOTE_MAX = 262144      # bytes of summary asked for
+FRESH_SECS = 600         # a summary generated this recently shows no "as of"
 DEFAULT_HOME = os.path.expanduser("~/Documents/firstmate")
 
 # ---- tiny markup: {#rrggbb} fg, {@rrggbb} bg, {b} bold, {v} reverse, {/} reset (lifted from the design build.py); {>url} opens a link, {>} closes it ----
@@ -196,7 +201,8 @@ def render_px(g, pal, w=12):  # every split cell is a ▀, so all the halves in 
 CUP = render_px([list(r) for r in ["YYYY", ".YY.", ".yy.", "yyyy"]], PROPS, 4)
 
 # ---- reading one worker (read-only, cheap) ----
-EVENT = re.compile(r"^(working|needs-decision|blocked|done|failed|paused|resolved|captain-held|note)\b((?:\s*\[[^\]]*\])*)\s*:\s?(.*)")
+CORR = r"corr=[0-9A-Fa-f]{16}\b"  # the unbracketed correlation token Firstmate's reply library writes after a verb
+EVENT = re.compile(r"^(working|needs-decision|blocked|done|failed|paused|resolved|captain-held|note)\b((?:\s*(?:\[[^\]]*\]|" + CORR + r"))*)\s*:\s?(.*)")
 AT = re.compile(r"\bat=(\d+)")
 KEYED = re.compile(r"\bkey=([^\]\s]+)")
 VALIDATING = re.compile(r"no-mistakes|validat", re.I)
@@ -239,6 +245,49 @@ def status_state(lines):
         state, text, at, key = verb, body, int(stamp.group(1)) if stamp else at, k[1] if k else ""
     return state, text, at, key
 
+NOTE_KEY = re.compile(r"\s*\[key=([^\]\s]+)\]\s*")  # a key at the head of the note: "needs-decision: [key=x] summary"
+SLUG = re.compile(r"[A-Za-z0-9._-]+")
+HOLD_RELAY = "captain-hold-"  # a second mate's relay of a captain hold: it waits on the captain's rule, not on an answer
+CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f{}]+")
+
+def clean(text):  # remote text never carries a terminal escape or a markup brace into a line
+    return " ".join(CONTROL.sub(" ", text or "").split())
+
+def open_keys(lines):
+    """-> [(key, kind, text, at)] still open after the whole log, in the order they were raised: Firstmate's per-key fold. A bare line is key `default`;
+    `resolved` and `captain-held` close only their own key; any other line (done, failed, working, paused, note) closes nothing."""
+    open_ = {}
+    for line in lines:
+        m = EVENT.match(line)
+        if not m: continue
+        verb, tok, body = m.groups()
+        k = KEYED.search(tok or "")
+        key = k[1] if k else ""
+        if not key:
+            n = NOTE_KEY.match(body)
+            if n: key, body = n[1], body[n.end():]
+        if key and not SLUG.fullmatch(key): continue  # a malformed key is skipped, never rewritten to default
+        key = key or "default"
+        if verb in ("resolved", "captain-held"): open_.pop(key, None)
+        elif verb in ("needs-decision", "blocked"):
+            stamp = AT.search(tok or "") or AT.search(line)
+            open_.pop(key, None)  # asked again: the newest raising, at the end
+            open_[key] = (key, verb, " ".join(re.sub(r"\[" + CORR + r"\]|" + CORR, " ", body).split()), int(stamp[1]) if stamp else 0)
+    return list(open_.values())
+
+def file_stamp(path):  # what changed: a log is read again only when its mtime or size moves
+    try: st = os.stat(path)
+    except OSError: return None
+    return (st.st_mtime_ns, st.st_size)
+
+@functools.lru_cache(maxsize=32)
+def mate_fold(path, stamp):  # -> open_keys over the whole file, kept until its stamp changes
+    if stamp is None: return ()
+    try:
+        with open(path, "rb") as f: lines = f.read().decode("utf-8", "replace").splitlines()
+    except OSError: return ()
+    return tuple(open_keys(lines))
+
 TITLED = re.compile(r"- \[.\] (\S+) - (.+?)(?= \((?:repo|kind|hold|hold-kind|hold-until): | \(since \d|$)")
 HELD = re.compile(r"\(hold-until: ([^)\s]+)\)")
 HOLD = re.compile(r"\(hold(?:-until)?: ")  # the captain's hold marker, with or without a date
@@ -257,9 +306,9 @@ def backlog(path, stamp):  # -> {task id: (title, hold-until or "", held)} from 
 def read_worker(state_dir, wid, now):
     meta = read_meta(os.path.join(state_dir, wid + ".meta"))
     status_path = os.path.join(state_dir, wid + ".status")
-    st, text, at, key = status_state(tail(status_path))
     kind = meta.get("kind", "ship")
-    if kind == "secondmate": return read_secondmate(wid, meta, st, text, at, key, mtime(status_path), now)
+    if kind == "secondmate": return read_secondmate(wid, meta, mate_fold(status_path, file_stamp(status_path)), mtime(status_path), now)
+    st, text, at, key = status_state(tail(status_path))
     last_active = max(mtime(status_path), mtime(os.path.join(state_dir, wid + ".turn-ended")))
     fed_at = mtime(os.path.join(state_dir, wid + ".inbox", "handled"))  # dir mtime moves when a message is handled
     spawn = meta.get("spawn_gen", "")[1:].split(".")[0]
@@ -291,18 +340,27 @@ def read_worker(state_dir, wid, now):
                 age=age(now - born), hunger=hunger, hn=hn, ws=meta.get("herdr_workspace_id"), tab=meta.get("herdr_tab_id"),
                 pane=meta.get("herdr_pane_id"), decision=dec, held=held)
 
-def read_secondmate(wid, meta, st, text, at, key, last_active, now):
-    """A second mate (kind=secondmate): one fixed warden, labelled by its id. Only an open needs-decision or blocked line moves it (calling, sick, with a card);
-    otherwise it dozes calmly, as a quiet second mate is healthy. Local data only: no crew, PR or report of its own is read."""
-    dec, mood, bubble, sub, hunger, hn = None, "asleep", "", "idle", None, "second mate"
-    if st in ("needs-decision", "blocked"):
-        dec = dict(kind=st, text=text, waiting=age(max(0, now - (at or last_active))), at=at or last_active, stamp=at, key=key, report="", pr="", title="", hold="")
-        mood, bubble, sub = ("calling", "your call!", "") if st == "needs-decision" else ("sick", "", "blocked")
-        waited = now - (at or last_active)
+def read_secondmate(wid, meta, opens, last_active, now):
+    """A second mate (kind=secondmate): one fixed warden, labelled by its id. Its open needs-decision and blocked keys (opens, the whole log's per-key fold) each make a card
+    and move it (calling, sick); a captain-hold-* relay is a card too, at the end, but only counts as "on hold". Otherwise it dozes calmly, as a quiet second mate is healthy.
+    This is local data only: the mate's crew comes from MateSummary, applied by the Pet."""
+    decs = []
+    for key, kind, text, at in opens:
+        name = "" if key == "default" else key
+        decs.append(dict(kind="hold" if key.startswith(HOLD_RELAY) else kind, text=clean(text), waiting=age(max(0, now - (at or last_active))), at=at or last_active,
+                         stamp=at, key=name, report="", pr="", title=clean(name), hold=""))
+    asks = [d for d in decs if d["kind"] != "hold"]
+    calls = [d for d in asks if d["kind"] == "needs-decision"]
+    dec = max(calls or asks, key=lambda d: d["at"], default=None)
+    holds = len(decs) - len(asks)
+    mood, bubble, sub, hunger, hn = "asleep", "", f"{holds} on hold" if holds else "idle", None, "second mate"
+    if asks:
+        mood, bubble, sub = ("calling", "your call!" if len(asks) == 1 else f"{len(asks)} need you!", "") if calls else ("sick", "", "blocked")
+        waited = now - min(d["at"] for d in asks)
         hunger, hn = max(0, 5 - int(max(0, waited) // HUNGER_STEP)), "waiting " + age(max(0, waited))
-    return dict(id=wid, project=wid, task=meta.get("remote_host", "") or "second mate", kind="secondmate", mate=True, mood=mood, bubble=bubble, sub=sub, born=0, age="2nd mate",
-                hunger=hunger, hn=hn, acc="collar", colour=SECOND, ws=meta.get("herdr_workspace_id"), tab=meta.get("herdr_tab_id"),
-                pane=meta.get("herdr_pane_id"), decision=dec, held=False)
+    return dict(id=wid, project=wid, task=meta.get("remote_host", "") or "second mate", host=meta.get("remote_host", ""), kind="secondmate", mate=True, mood=mood, bubble=bubble, sub=sub, born=0,
+                age="2nd mate", hunger=hunger, hn=hn, acc="collar", colour=SECOND, ws=meta.get("herdr_workspace_id"), tab=meta.get("herdr_tab_id"),
+                pane=meta.get("herdr_pane_id"), decision=dec, decisions=decs, holds=holds, held=False)
 
 CREW = re.compile(r"state: (\S+) · source: (\S+)(?: · (.*))?")
 STEP = re.compile(r"validating \(([^)]+)\)")
@@ -650,7 +708,7 @@ def log_room(entries, h, w, page=0):  # -> h lines of w columns: the creatures' 
     lines = [" " + c(HEAD, "captain's log", True) + c(DIM, f" · {num(len(entries), 'day')}" if entries else " · nothing logged yet") + page_keys(page, len(pages))]
     return [padr(l, w) for l in (lines + pages[page])[:h]] + [" " * w] * (h - 1 - len(pages[page]))
 
-ACTION = {"needs-decision": ("decide", MC["calling"]), "review": ("review", "7dcfff"), "blocked": ("unblock", MC["sick"])}  # what each open item asks of the captain
+ACTION = {"needs-decision": ("decide", MC["calling"]), "review": ("review", "7dcfff"), "blocked": ("unblock", MC["sick"]), "hold": ("on hold", DIM.lstrip("#"))}  # what each open item asks of the captain
 
 PULL = re.compile(r"https?://[^\s{}]+/pull/(\d+)[^\s{}]*")
 
@@ -678,7 +736,11 @@ def clip_links(parts, n, col):  # parts: [(text, url or "")] -> their text in co
         i += len(t)
     return out
 
-def decisions_of(workers): return sorted((x for x in workers if x.get("decision")), key=lambda x: x["decision"]["at"])  # longest waiting first
+def cards_of(x):  # a worker's needs-you cards: one, or one per open key for a second mate (each a copy of the mate carrying that decision)
+    if x.get("mate"): return [{**x, "decision": d} for d in x.get("decisions", [])]
+    return [x] if x.get("decision") else []
+
+def decisions_of(workers): return sorted((y for x in workers for y in cards_of(x)), key=lambda y: (y["decision"]["kind"] == "hold", y["decision"]["at"]))  # longest waiting first; a mate's hold relays last
 
 def decision_room(decs, h, w, ans=None):  # -> h lines of w columns: the creatures' place in the needs-you view; one card each, oldest first, "+N more" when they overflow; ans: the live pane's answers
     sel = ans.pick(decs) if ans else -1
@@ -723,7 +785,7 @@ def options(text):  # -> the options a card's text lists, in order: "(a) ... (b)
     if len(parts) < 2 or not all(parts) or any(len(p) > 60 for p in parts): return []
     return parts
 
-WHAT = {"needs-decision": "decision", "blocked": "blocker", "review": "review request"}
+WHAT = {"needs-decision": "decision", "blocked": "blocker", "review": "review request", "hold": "captain hold"}
 
 def answer_note(x, answer):  # -> the note's text: it stands alone, naming the project, the task, the decision it answers and the answer
     d = x["decision"]
@@ -750,7 +812,7 @@ def send_note(home, text, rid, run=None):  # -> (sent?, receipt): one `bin/fm-in
     if r.returncode == 3: return False, f"saved as note {out.get('id')} but Firstmate was not woken: {why}"
     return False, f"not sent: {why}"
 
-def ident(x): return (x["id"], x["decision"].get("stamp", 0), x["decision"]["text"])  # one decision, across polls
+def ident(x): return (x["id"], x["decision"].get("key", ""), x["decision"].get("stamp", 0), x["decision"]["text"])  # one decision, across polls
 
 class Answer:
     """The needs-you view's answers: a / s pick a card, 1-9 one of its options or e a typed answer; it shows the answer, and only f sends it. Esc backs out."""

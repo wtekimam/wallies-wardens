@@ -138,7 +138,7 @@ The request id is `wardens-` and a hash of the task, the decision (its key, its 
 Every 3 seconds, for each `state/<id>.meta` in the Firstmate home, it reads:
 
 - `state/<id>.meta`: project, kind, spawn time, Herdr ids (and, for a second mate, `remote_host`)
-- the last 8 KB of `state/<id>.status`
+- the last 8 KB of `state/<id>.status` (for a second mate, the whole file: see Second mates; it is read again only when its mtime or size changes)
 - the mtime of `state/<id>.turn-ended` and of `state/<id>.inbox/handled/`
 - whether `data/<id>/report.md` exists, only for a worker that needs you
 - `data/backlog.md`, for the title and `hold-until` of a worker that needs you, read again only when its mtime changes
@@ -185,15 +185,19 @@ Its mood comes from that pane's `agent_status`, not from status files:
 
 It has no hearts (the line reads `main session`), no accessory rotation (always the collar).
 
-**Second mates:** a `state/<id>.meta` with `kind=secondmate` is drawn as a second mate, not a worker. It reads only that home's local files (its meta and status tail): no SSH, no remote state, no crew counts.
+**Second mates:** a `state/<id>.meta` with `kind=secondmate` is drawn as a second mate, not a worker. It reads that home's local files (its meta and its whole routed status log).
 It sits after the main session and before the workers, labelled by its id (`2 mini`) over its `remote_host` (`second mate` when the meta has none), with `2nd mate` as its age. It has one fixed look, magenta with a cyan collar, so it is never mistaken for a project's colour and takes no accessory from the project cycle. It counts toward the eight, but not toward `aboard`, and it is never credited a trophy (its `project=` is its remote home, not a project).
-It never says `building` or `investigating`, never shows `PR ready!` or `report ready!`, and never parties:
+It never says `building` or `investigating`, never shows `PR ready!` or `report ready!`, and never parties.
+
+What it has open is the whole log folded per key, the way Firstmate folds it, not its newest line: a bare `needs-decision` / `blocked` line is key `default`, `[key=x]` names its own, `resolved [key=x]` (or `captain-held`) closes only `x`, asking again replaces the earlier ask, and no other line (`done`, `failed`, `working`, `paused`, `note`) closes anything. So a decision from last week survives any number of later lines. A key may sit after the verb (`needs-decision [key=x]:`) or at the head of the note (`needs-decision: [key=x] …`), and Firstmate's unbracketed `corr=<hex>` token after the verb is accepted and left out of the card text.
+Each open key is one card in the needs-you view, headed by the mate's id and the key, oldest first:
 
 | its status | mood | text |
 |---|---|---|
-| an open `needs-decision` | calling | `"your call!"`, hearts drain as for a worker, and a card in the needs-you view |
-| an open `blocked` | sick | blocked, and a card in the needs-you view |
-| anything else (working, done, quiet, no status, however long) | asleep | idle, `second mate`; never `silent Nh`, as a quiet second mate is healthy |
+| an open `needs-decision` key | calling | `"your call!"` (`"3 need you!"` for three open keys), hearts drain from the oldest, a card each |
+| an open `blocked` key, no open decision | sick | blocked, a card each |
+| only `captain-hold-*` relays open | asleep | `N on hold`; a card each, `on hold`, at the end of the needs-you view; the mate never calls or drains hearts for them |
+| nothing open (however long quiet) | asleep | idle, `second mate`; never `silent Nh`, as a quiet second mate is healthy |
 
 **Hunger:** five solid hearts (●, hollow ○ when lost), then `fed` or `waiting 25m` (just `4d 13h` when the word would not fit the cell). They drain by one every 10 minutes, and only while the worker is calling (waiting on you). A new handled inbox message fills them again. That covers your prompts and Firstmate's, including while you are away. A worker that stops calling is also full again. Nothing else drains hunger.
 
