@@ -408,7 +408,7 @@ class CrewState:
         line = None
         try:
             r = (self.run or subprocess.run)([self.script, wid], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=CREW_TIMEOUT,
-                                              env={**os.environ, "FM_HOME": self.home, "FM_CREW_STATE_NO_FORGE": "1"})  # no forge read: Wardens makes no network calls
+                                              env={**os.environ, "FM_HOME": self.home, "FM_CREW_STATE_NO_FORGE": "1"})  # no forge read: that is the one network leg of this script
             out = (r.stdout or "").strip().splitlines()
             line = out[-1] if r.returncode == 0 and out else None
         except Exception: pass
@@ -417,6 +417,112 @@ class CrewState:
 
     def forget(self, live):  # drop the answers of workers no longer shown
         with self.lock: self.answers = {k: v for k, v in self.answers.items() if k in live}
+
+SUMMARY_SCHEMA = "fm-secondmate-home-summary.v1"
+LIVE_STATES = ("working", "parked")  # states a run-step source turns into "reviewing"
+
+def parse_summary(out):
+    """-> a remote second mate's published home-summary.json as what the pet needs, or None when it is not that file. `valid: false` is still trusted
+    for active_children and endpoints (partial, as fm-fleet-snapshot does); only the schema and the shape of those lists are checked."""
+    try: s = json.loads(out.decode("utf-8", "replace") if isinstance(out, bytes) else out or "")
+    except ValueError: return None
+    gen = s.get("generated_epoch") if isinstance(s, dict) else None
+    if not isinstance(s, dict) or s.get("schema") != SUMMARY_SCHEMA or not isinstance(gen, (int, float)) or isinstance(gen, bool): return None
+    act, ends = s.get("active_children"), s.get("endpoints", [])
+    if not isinstance(act, list) or not isinstance(ends, list): return None
+    kids, seen = [], set()
+    for ch in [x for x in act if isinstance(x, dict)] + [x for x in ends if isinstance(x, dict)]:  # active children first (they carry a title and what they do), then the rest of the endpoints
+        wid = ch.get("id")
+        if not isinstance(wid, str) or not wid or wid in seen: continue
+        seen.add(wid)
+        state, source = (clean(str(ch.get("state") or "unknown")), str(ch.get("source") or ""))
+        kids.append(dict(id=clean(wid), state="reviewing" if source == "run-step" and state in LIVE_STATES else state,
+                         title=clean(str(ch.get("name") or ch.get("repo") or "")), doing=clean(str(ch.get("doing") or ""))))
+    counts = s.get("counts") if isinstance(s.get("counts"), dict) else {}
+    queued = counts.get("queued") if isinstance(counts.get("queued"), int) and not isinstance(counts.get("queued"), bool) else len(s.get("queued") or [])
+    return dict(generated=int(gen), valid=s.get("valid") is not False, children=kids, queued=queued)
+
+def run_group(cmd, timeout=None, env=None, **_):  # subprocess.run's stand-in with its own session: no controlling tty, and a timeout takes the whole process group (fm-on.sh and the ssh under it)
+    import signal, subprocess
+    p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env, start_new_session=True)
+    try: out, _ = p.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try: os.killpg(p.pid, signal.SIGKILL)
+        except OSError: pass
+        p.communicate()
+        raise
+    return subprocess.CompletedProcess(cmd, p.returncode, out, b"")
+
+class MateSummary:
+    """A remote second mate's own published state/home-summary.json, read through Firstmate's `bin/fm-on.sh <id> fm-remote-file.sh get state/home-summary.json`
+    (read-only), every REMOTE_POLL seconds per mate on a background thread, so a poll and the UI never wait on it. It runs in its own session, so ssh can never
+    prompt over the pane, and is killed after REMOTE_TIMEOUT. The last valid answer is kept in memory; a failed read keeps it, marked not ok.
+    wait (--once): ask inline instead. A missing script is no answer at all."""
+    def __init__(self, home, run=None, wait=False):  # run: subprocess.run's stand-in for tests
+        self.home, self.run, self.wait = home, run or run_group, wait
+        self.script = os.path.join(home, "bin", "fm-on.sh")
+        self.recs, self.asking, self.lock = {}, set(), threading.Lock()  # recs: id -> dict(good=its last valid summary or None, ok=did the last read work, asked=when)
+
+    def __call__(self, wid, now):  # -> dict(good, ok) for wid, or None before its first answer
+        with self.lock:
+            rec = self.recs.get(wid)
+            if (rec and now - rec["asked"] < REMOTE_POLL) or wid in self.asking or not os.access(self.script, os.X_OK): return rec and dict(rec)
+            self.asking.add(wid)
+        if not self.wait:
+            threading.Thread(target=self.ask, args=(wid, now), daemon=True).start(); return rec and dict(rec)
+        self.ask(wid, now)
+        return dict(self.recs[wid])
+
+    def ask(self, wid, now):
+        import subprocess
+        good = None
+        try:
+            r = self.run([self.script, wid, "fm-remote-file.sh", "get", "state/home-summary.json", str(REMOTE_MAX)], capture_output=True, timeout=REMOTE_TIMEOUT,
+                         start_new_session=True, stdin=subprocess.DEVNULL, env={**os.environ, "FM_HOME": self.home})
+            good = parse_summary(r.stdout) if r.returncode == 0 else None
+        except Exception: pass
+        finally:
+            with self.lock:
+                old = self.recs.get(wid, {}).get("good")
+                self.recs[wid] = dict(good=good or old, ok=good is not None, asked=now); self.asking.discard(wid)
+
+    def forget(self, live):  # drop the mates no longer shown
+        with self.lock: self.recs = {k: v for k, v in self.recs.items() if k in live}
+
+def as_of(secs):  # how old a summary is: 7m, 5h, 2d
+    m = max(1, int(secs // 60))
+    return f"{m}m" if m < 60 else f"{m // 60}h" if m < 1440 else f"{m // 1440}d"
+
+def glance(parts, secs, fresh, unreachable, room):  # a mate's crew in one cell line: "2 reviewing · 3 parked", or as of 2d · 3 on hold; what does not fit goes, the freshness last
+    tag = "unreachable" if unreachable else "" if fresh else "as of " + as_of(secs)
+    short = "unreachable" if unreachable else "" if fresh else as_of(secs) + " old"
+    join = lambda *xs: " · ".join(x for x in xs if x)
+    rest = join(*parts)
+    for cand in (join(tag, rest), join(short, rest), tag):
+        if cand and len(cand) <= room: return cand
+    for k in range(len(parts), 0, -1):
+        if len(join(*parts[:k])) <= room: return join(*parts[:k])
+    return clip(join(tag, rest), room) or "idle"
+
+def mate_crew(w, rec, now):
+    """Fold a remote mate's summary answer (or none) into its warden: the second label line, the glance under the hearts, and w["crew"] for the crew view
+    (status: off = not read, unknown = no good read yet, ok, unreachable = the last read failed and the data is the last good one)."""
+    holds = w["holds"]
+    good = rec and rec["good"]
+    if not good:
+        w["line2"] = f"{w['task']} · crew ?"
+        w["crew"] = dict(status="unknown", children=[], queued=0, holds=holds, secs=0, partial=False)
+        return w
+    secs, unreachable = max(0, now - good["generated"]), not rec["ok"]
+    crew = [k for k in good["children"] if k["state"] != "done"]
+    counts = {}
+    for k in crew: counts[k["state"]] = counts.get(k["state"], 0) + 1
+    order = [x for x in ("reviewing", "working", "parked") if x in counts] + sorted(x for x in counts if x not in ("reviewing", "working", "parked"))
+    parts = [f"{counts[x]} {x}" for x in order] + [f"{good['queued']} queued"] * bool(good["queued"]) + [f"{holds} on hold"] * bool(holds)
+    w["line2"], w["crew_n"] = f"{w['task']} · {len(crew)} crew", len(crew)
+    if w["mood"] == "asleep": w["sub"] = glance(parts, secs, secs <= FRESH_SECS and not unreachable, unreachable, CW - 1)
+    w["crew"] = dict(status="unreachable" if unreachable else "ok", children=good["children"], queued=good["queued"], holds=holds, secs=secs, partial=not good["valid"])
+    return w
 
 def age(secs):
     m = int(secs // 60)
@@ -546,8 +652,8 @@ def captains_log(ledger, now):  # -> [(date, [markup word, ...])], newest day fi
 
 # ---- the pet: keeps accessories stable, parties workers whose merge just got recorded, lists today's trophies ----
 class Pet:
-    def __init__(self, home, list_panes=None, crew=None):  # list_panes() -> Herdr's pane list; None (no Herdr) means no main Mochi; crew(id, now) -> a crew-state line or None
-        self.home, self.list_panes, self.crew = home, list_panes, crew
+    def __init__(self, home, list_panes=None, crew=None, remote=None):  # list_panes() -> Herdr's pane list; None (no Herdr) means no main Mochi; crew(id, now) -> a crew-state line or None; remote(id, now) -> a remote mate's summary answer or None (None: nothing remote is read)
+        self.home, self.list_panes, self.crew, self.remote = home, list_panes, crew, remote
         self.state = os.path.join(home, "state")
         self.ledger = Ledger(self.state)
         self.accs, self.party, self.trophies, self.log, self.logged, self.primed, self.week, self.landed = {}, {}, [], [], None, False, True, 0
@@ -559,7 +665,7 @@ class Pet:
         for wid in ids:
             try: w = read_worker(self.state, wid, now)
             except OSError: continue  # removed between scandir and read
-            if w.get("mate"): mates.append(w)  # a second mate: its own fixed look, no accessory, party or crew-state read
+            if w.get("mate"): mates.append(w)  # a second mate: its own fixed look, no accessory, party or crew-state read; its crew below
             elif not w["held"]: workers.append(w)  # a captain-held worker is parked: out of the strip, its totals and its cards
         workers.sort(key=lambda w: (w["born"], w["id"]))
         live = {w["id"]: w["project"] for w in workers}
@@ -574,6 +680,10 @@ class Pet:
         self.primed = True
         self.party = {k: t for k, t in self.party.items() if t > now and k in live}
         if self.crew: self.crew.forget(live)
+        if self.remote: self.remote.forget({m["id"] for m in mates})
+        for m in mates:
+            if self.remote and m["host"]: mate_crew(m, self.remote(m["id"], now), now)
+            else: m["crew"] = dict(status="off", children=[], queued=0, holds=m["holds"], secs=0, partial=False)  # no remote read: PET_REMOTE=0, or a mate with no remote_host
         for w in workers:
             if w["id"] in self.party: w.update(mood="party", bubble="", sub="merged!", hunger=5, hn="fed")
             elif self.crew and w["mood"] != "party": review(w, self.crew(w["id"], now))
@@ -613,12 +723,12 @@ def hearts(n): return c(HEART, "●" * n) + c(DIM, "○" * (5 - n))  # ● is so
 def cell(i, w, tick=None):  # tick None: the still frame
     n = f"{i} "  # one column of each line stays free between cells
     proj = c(KEY, str(i), True) + " " + c(FG, clip(w["project"], CW - 1 - len(n)), True)
-    name, tag = w.get("task") or short_task(w["id"], w["project"]), w.get("decision") and w["decision"]["kind"] == "needs-decision" and w["decision"]["text"]
+    name, tag = w.get("line2") or w.get("task") or short_task(w["id"], w["project"]), not w.get("mate") and w.get("decision") and w["decision"]["kind"] == "needs-decision" and w["decision"]["text"]
     if tag:  # a calling Mochi says what the call is about: "task · tag" on the second label line
         name = clip(name, 8)
         task = c(SUB, name) + c(HEAD, clip(" · " + tag, CW - 1 - len(name)))
     else: task = c(SUB, clip(name, CW - 1))
-    last = c(FG, f'"{w["bubble"]}"', True) if w["bubble"] else c(DIM, w["sub"])
+    last = c(FG, f'"{w["bubble"]}"', True) if w["bubble"] else c(DIM, clip(w["sub"], CW - 1))
     f = 0 if tick is None else ((tick // 2 if w["mood"] == "asleep" else tick) + i) % 2  # neighbours out of step; asleep at half speed
     body = creature(w["mood"], w.get("acc"), w.get("colour", colour_of(w["project"])), f)
     mid = lambda x: center(x, CW - 1) + " "  # the sprite and its labels share one centre line; the last column stays free between cells
@@ -706,6 +816,49 @@ def log_room(entries, h, w, page=0):  # -> h lines of w columns: the creatures' 
     pages = log_pages(entries, h, w)
     page = min(max(page, 0), len(pages) - 1)
     lines = [" " + c(HEAD, "captain's log", True) + c(DIM, f" · {num(len(entries), 'day')}" if entries else " · nothing logged yet") + page_keys(page, len(pages))]
+    return [padr(l, w) for l in (lines + pages[page])[:h]] + [" " * w] * (h - 1 - len(pages[page]))
+
+# ---- the crew view (g): each second mate's crew, from its published summary ----
+CREW_COL = dict(reviewing=MC["training"], working=MC["busy"], parked=MC["calling"], failed=MC["sick"])  # a state's colour; any other (done, unknown) is quiet
+
+def crew_lines(mates, w):  # -> [(lines of one mate)]: a header with the mate's freshness, then its children, or "nobody aboard" and the queued and on-hold counts
+    blocks = []
+    for m in mates:
+        cr = m.get("crew") or dict(status="off", children=[], queued=0, holds=m.get("holds", 0), secs=0, partial=False)
+        st, dim = cr["status"], cr["status"] == "unreachable"
+        fresh = {"off": c(DIM, "crew not read · PET_REMOTE=0" if m.get("host") else "no remote home"), "unknown": c(DIM, "crew ?")}.get(st)
+        if fresh is None: fresh = c(DIM, "as of " + as_of(cr["secs"])) + (c(HEART, " · unreachable") if dim else "") + c(DIM, " · partial") * cr["partial"]
+        head = " " + c(FG, m["id"], True) + c(DIM, " · " + (m.get("host") or "second mate") + " · ") + fresh
+        rows = []
+        kids = [k for k in cr["children"] if k["state"] != "done"]
+        for k in kids:
+            col = DIM.lstrip("#") if dim else CREW_COL.get(k["state"], DIM.lstrip("#"))
+            lead = "  " + c(col, "●") + " " + c(col, k["state"].ljust(9)[:9]) + " " + c(FG if not dim else DIM, padr(clip(k["id"], 24), 24)) + " "
+            text = k["title"] or k["doing"]
+            rows.append(lead + c(SUB if not dim else DIM, clip(text, max(1, w - 1 - vis(lead)))) if text else lead.rstrip())
+        done = [k["id"] for k in cr["children"] if k["state"] == "done"]
+        if done:
+            lead = "  " + c(DIM, "●") + " " + c(DIM, "done".ljust(9)) + " "
+            rows.append(lead + c(DIM, clip(" · ".join(done[:4]) + (f" · +{len(done) - 4}" if len(done) > 4 else ""), max(1, w - 1 - vis(lead)))))
+        extra = [f"{cr['queued']} queued"] * bool(cr["queued"]) + [f"{cr['holds']} on hold"] * bool(cr["holds"])
+        if st in ("ok", "unreachable") and not kids: rows.insert(0, "  " + c(DIM, " · ".join(["nobody aboard"] + extra)))
+        elif extra: rows.append("  " + c(DIM, " · ".join(extra)))
+        blocks.append([head] + rows)
+    return blocks
+
+def crew_pages(mates, h, w):  # -> pages of h - 1 lines: each mate's block in order, a mate's header never alone at a page's end
+    cap, pages = max(2, h - 1), [[]]
+    for block in crew_lines(mates, w):
+        for i, line in enumerate(block):
+            if len(pages[-1]) + (2 if i == 0 else 1) > cap: pages.append([])
+            pages[-1].append(line)
+    return pages
+
+def crew_room(mates, h, w, page=0):  # -> h lines of w columns: the creatures' place in the crew view; paged (a / s) when it does not fit
+    pages = crew_pages(mates, h, w)
+    page = min(max(page, 0), len(pages) - 1)
+    aboard = sum(m.get("crew_n", 0) for m in mates)
+    lines = [" " + c(HEAD, "crew", True) + c(DIM, f" · {num(len(mates), 'mate')}" + (f" · {aboard} aboard" if aboard else "") if mates else " · no second mates") + page_keys(page, len(pages))]
     return [padr(l, w) for l in (lines + pages[page])[:h]] + [" " * w] * (h - 1 - len(pages[page]))
 
 ACTION = {"needs-decision": ("decide", MC["calling"]), "review": ("review", "7dcfff"), "blocked": ("unblock", MC["sick"]), "hold": ("on hold", DIM.lstrip("#"))}  # what each open item asks of the captain
@@ -872,27 +1025,29 @@ class Answer:
         else: return lines + body
         return lines + body[:max(0, room - len(lines) - 1)] + ["   " + act]
 
-def crew(workers, landed):  # -> the title's parts, most important first: who is aboard, how many need the captain, how many landed today (Herdr's pane label already names the pet)
+def crew(workers, landed):  # -> the title's parts, most important first: who is aboard, how many need the captain, how many landed today, then (shown right after "aboard") how many crew the second mates have (Herdr's pane label already names the pet)
     n, d = sum(not (x.get("main") or x.get("mate")) for x in workers), len(decisions_of(workers))
-    return [c(FG, f"⚓ {n} aboard", True), d and c(HEAD, f"{d} need{'s' * (d == 1)} you", True), landed and c(GOLD, f"{landed} landed today", True)]
+    on = sum(x.get("crew_n", 0) for x in workers if x.get("mate"))
+    return [c(FG, f"⚓ {n} aboard", True), d and c(HEAD, f"{d} need{'s' * (d == 1)} you", True), landed and c(GOLD, f"{landed} landed today", True), on and c(FG, f"{on} on mates", True)]
 
 def panel(workers, rows, w=W, keys=(), landed=0, foot=None, col=None):
     more = len(workers) - SHOWN
     parts, ks = crew(workers, landed), list(keys)
     if any(" needs you (" in k for k in ks): parts[1] = ""  # the strip's "d needs you (N)" already says it on this line
-    title = lambda: c(DIM, " · ").join(p for p in parts if p)
+    title = lambda: c(DIM, " · ").join(p for p in (parts[0], parts[3], parts[1], parts[2]) if p)
     mk = lambda: (c(KEY, f"+{more} more", True) + c(DIM, " · ") if more > 0 else "") + c(LIVE, "●") + c(DIM, f" live {POLL}s") + "".join(ks)
-    # a tight bar drops the least important first: the hints after the third, "landed today", the third hint, "needs you", the second hint; never "aboard", "+N more" or q
-    for xs, i in [(ks, i) for i in range(len(ks) - 1, 2, -1)] + [(parts, 2), (ks, 2), (parts, 1), (ks, 1)]:
+    # a tight bar drops the least important first: the hints after the fourth, "on mates", the fourth hint (the crew's), "landed today", the third hint, "needs you", the second hint; never "aboard", "+N more" or q
+    for xs, i in [(ks, i) for i in range(len(ks) - 1, 3, -1)] + [(parts, 3), (ks, 3), (parts, 2), (ks, 2), (parts, 1), (ks, 1)]:
         if 5 + vis(title()) + vis(mk()) <= w - 1: break
         if i < len(xs): xs[i] = ""
     return frame(title(), rows, mk(), w, foot, col)
 
-def creatures(shown, trophies, width=W, tick=None, view=None, decs=(), week=False, page=0, log=(), ans=None):  # up to eight Mochis, as many across as fit, CH rows each: sprite, two label lines, mood, hearts, bubble; trophies down the right edge
+def creatures(shown, trophies, width=W, tick=None, view=None, decs=(), week=False, page=0, log=(), ans=None, everyone=None):  # up to eight Mochis, as many across as fit, CH rows each: sprite, two label lines, mood, hearts, bubble; trophies down the right edge
     cols, nrows, w = grid(len(shown), width)
     if view == "t": return trophy_room(trophies, CH * nrows, w - 2, week, page)
     if view == "d": return decision_room(decs, CH * nrows, w - 2, ans)
     if view == "c": return log_room(log, CH * nrows, w - 2, page)
+    if view == "g": return crew_room([x for x in (shown if everyone is None else everyone) if x.get("mate")], CH * nrows, w - 2, page)
     room = w - 2 - TW
     if not shown: body = [""] * 5 + [center(c(DIM, "no workers aboard · Mochi waits for the next task"), room)] + [""] * 5
     else:
@@ -913,8 +1068,8 @@ def divider(w, view): return w - 2 - TW if view is None else None  # the trophy 
 def render(workers, trophies, width=W, tick=None, view=None, week=False, page=0, log=(), landed=0, ans=None):
     shown, w = workers[:SHOWN], grid(len(workers), width)[2]
     col, decs = divider(w, view), decisions_of(workers)
-    rows = [" " * col + c(FRAME, "│") if col is not None else ""] + creatures(shown, trophies, width, tick, view, decs, week, page, log, ans)
-    foot = (" " + hint("t", "trophies", "t", view) + "  " + dec_hint(view, len(decs)) + "  " + hint("c", "log", "c", view) + "  " + week_hint(week) + "  " +
+    rows = [" " * col + c(FRAME, "│") if col is not None else ""] + creatures(shown, trophies, width, tick, view, decs, week, page, log, ans, workers)
+    foot = (" " + hint("t", "trophies", "t", view) + "  " + dec_hint(view, len(decs)) + "  " + hint("c", "log", "c", view) + "  " + hint("g", "crew", "g", view) + "  " + week_hint(week) + "  " +
             c(KEY, "r") + c(DIM, " redraw  ") + c(KEY, "q") + c(DIM, " close"))
     return panel(workers, rows, w, (), landed, foot, col)
 
@@ -929,10 +1084,10 @@ def layout_for(rows, n=0, width=W): return "full" if rows >= full_rows(n, width)
 def render_strip(workers, trophies, width=W, tick=None, view=None, week=False, page=0, log=(), landed=0, ans=None):
     shown, w = workers[:SHOWN], grid(len(workers), width)[2]
     decs = decisions_of(workers)
-    keys = [c(DIM, " · ") + x for x in (c(KEY, "q") + c(DIM, " close"), hint("t", "trophies", "t", view), dec_hint(view, len(decs)), hint("c", "log", "c", view), week_hint(week))]
+    keys = [c(DIM, " · ") + x for x in (c(KEY, "q") + c(DIM, " close"), hint("t", "trophies", "t", view), dec_hint(view, len(decs)), hint("g", "crew", "g", view), hint("c", "log", "c", view), week_hint(week))]
     if decs and view != "d": keys.insert(1, keys.pop(2))  # something waits: "d needs you (N)" outlives "t trophies" when the bar is tight
-    if view == "c": keys.insert(1, keys.pop(3))  # the open log's "c back" outlives the rest
-    return panel(workers, creatures(shown, trophies, width, tick, view, decs, week, page, log, ans), w, keys, landed, col=divider(w, view))
+    if view in ("c", "g"): keys.insert(1, keys.pop(4 if view == "c" else 3))  # the open log's "c back", or the crew's "g back", outlives the rest
+    return panel(workers, creatures(shown, trophies, width, tick, view, decs, week, page, log, ans, workers), w, keys, landed, col=divider(w, view))
 
 def draw(workers, trophies, rows, width=W, tick=None, view=None, week=False, page=0, log=(), landed=0, ans=None):  # -> lines for a terminal this size; never more lines than fit (that would scroll)
     lay = render if layout_for(rows, len(workers), width) == "full" else render_strip
@@ -1018,6 +1173,7 @@ def setting(key, default):  # the environment, then a KEY=value line in the plug
 
 def fm_home(): return os.path.expanduser(setting("FM_HOME", DEFAULT_HOME))
 def animate(): return setting("PET_ANIMATE", "1").lower() not in ("0", "off", "no", "false")
+def remote(): return setting("PET_REMOTE", "1").lower() not in ("0", "off", "no", "false")  # the one network read: a remote second mate's published summary
 
 ALIASES = dict(l="c", n="s", p="a")  # the old right-hand keys still work, unadvertised: every hint names a left-hand key
 KEYS = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1bO.|.", re.S)  # one read -> its keys; an arrow's whole escape sequence is one key, a lone Esc another
@@ -1068,11 +1224,12 @@ def live(pet):
                 if key == "q" or key == "\x1b" and not tiled: return  # Esc starts arrow keys too: only the popup takes it
                 if key == "r": last = None
                 if key == "w": pet.week, next_poll = not pet.week, 0  # the next loop polls, so the trophies are recomputed at once
-                if key in ("t", "d", "c", "w"): page = 0  # a new view or span starts on its first page
-                if key in ("t", "d", "c"): view = None if view == key else key  # same height in every view, so the strip never refits
-                if key in ("s", "a") and view in ("t", "c"):  # page through trophies or log entries that do not fit
+                if key in ("t", "d", "c", "g", "w"): page = 0  # a new view or span starts on its first page
+                if key in ("t", "d", "c", "g"): view = None if view == key else key  # same height in every view, so the strip never refits
+                if key in ("s", "a") and view in ("t", "c", "g"):  # page through trophies, log entries or crew that do not fit
                     _, nrows, w = grid(len(workers), size.columns)
-                    pages = trophy_pages(pet.trophies, CH * nrows, w - 2) if view == "t" else log_pages(pet.log, CH * nrows, w - 2)
+                    pages = (trophy_pages(pet.trophies, CH * nrows, w - 2) if view == "t" else log_pages(pet.log, CH * nrows, w - 2) if view == "c"
+                             else crew_pages([x for x in workers if x.get("mate")], CH * nrows, w - 2))
                     page = min(max(page + (1 if key == "s" else -1), 0), len(pages) - 1)
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, old)
@@ -1082,7 +1239,7 @@ def main(argv):
     if "--pin" in argv: return pin(os.environ.get("HERDR_BIN_PATH", "herdr"), fm_home())
     herdr = os.environ.get("HERDR_BIN_PATH", "herdr")  # ponytail: one `pane list` per poll (every POLL s); a missing herdr just means no main Mochi
     home = fm_home()
-    pet = Pet(home, lambda: herdr_call(herdr, "pane", "list")["panes"], CrewState(home, wait="--once" in argv))
+    pet = Pet(home, lambda: herdr_call(herdr, "pane", "list")["panes"], CrewState(home, wait="--once" in argv), MateSummary(home, wait="--once" in argv) if remote() else None)
     if "--once" in argv:
         lay = render_strip if "--strip" in argv else render
         ws = pet.poll(time.time())

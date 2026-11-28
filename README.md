@@ -6,8 +6,8 @@ Each Mochi shows its worker's mood with a small idle animation, gets hungry whil
 and leaves a gold cup in a trophy column at the right edge for every project Firstmate records a merge for.
 A captain's log keeps a short entry for each day the fleet worked, and every PR it shows is a link you can Ctrl-click.
 
-Plain python3 (stdlib only) with no dependencies. It makes no network calls.
-It writes one thing only: an answer you send from the needs-you view (`d`), which goes to Firstmate as a note in your inbox (see Answering). Nothing else is written.
+Plain python3 (stdlib only) with no dependencies. Its only network use is one read-only fetch of each remote second mate's published summary per minute, through Firstmate's own `bin/fm-on.sh` (see Second mates); `PET_REMOTE=0` turns it off.
+It writes nothing under the Firstmate home, and no remote file of its own (Firstmate's job worker stages a job record on the mate for each read, as for any Firstmate remote read), except one thing: an answer you send from the needs-you view (`d`), which goes to Firstmate as a note in your inbox (see Answering). Nothing else is written.
 
 ## Install
 
@@ -47,6 +47,7 @@ A tiled strip on top of the Firstmate tab is the closest fit.
 
 **Title:** Herdr's pane label already says `Wallie's Wardens`, so the frame's own title is a crew summary instead: `⚓ 4 aboard · 1 needs you · 2 landed today`.
 `aboard` counts the workers (not the main session), `needs you` counts what waits on you (see `d`), and `landed today` counts today's merges, whichever span the trophies show. A part that would say 0 is left out, except `aboard`.
+With a second mate's crew known (see Second mates) the title adds `M on mates` right after `aboard`: `⚓ 1 aboard · 10 on mates · 3 need you`.
 On the right of the title bar: `+N more` when more workers than fit, and `● live 3s`.
 
 **Layout:** the frame fills the pane's width (at least 80 columns). Up to eight Mochis, as many across as fit beside the trophy column (two at 80 columns, six at 156, eight at 180), wrapping to more rows, the grid two columns in from the left border on every width (on a wide pane the space between the Mochis and the trophy column stays empty).
@@ -73,10 +74,11 @@ Every PR shows once, as a short `PR #<n>` link to its URL. No scrolling: what do
 One card is picked (`▸`), and you can answer it here instead of in chat with Firstmate (see Answering). The picked card always shows; cards before it make room.
 A Mochi that is calling about a decision also gets a short tag on its second label line: `task · <decision text>`, cut to fit.
 Press `c` for the captain's log: it swaps the Mochis for one entry per day the ledger has records for, newest day first, wrapped to the pane width (see Rules). When the entries don't fit, `a` and `s` page through them. `c` again returns to the Mochis.
-The footer, under a rule that joins the frame, shows `t trophies`, `d needs you (N)`, `c log`, `w today` (`w week` once toggled) (`back` for the open view), `r redraw` and `q close`.
+Press `g` for the crew view, each second mate's crew (see Second mates). `g` again returns to the Mochis.
+The footer, under a rule that joins the frame, shows `t trophies`, `d needs you (N)`, `c log`, `g crew`, `w today` (`w week` once toggled) (`back` for the open view), `r redraw` and `q close`.
 When the pane is too short for the full panel (16 rows, plus 11 per further row of Mochis), the pet draws the strip:
-the same Mochis and trophy column, with `q close`, `t trophies`, `d needs you (N)`, `c log` and `w today` after `● live 3s` in the title bar. The title there leaves out `needs you`, since `d needs you (N)` says it on the same line.
-When the bar is tight, the least important part goes first: `w`, then `c`, then `landed today`, then `t`, then `needs you`, then `d`. `⚓ N aboard`, `+N more` and `q close` always stay. With something waiting, `d` outlives `t`; with the log open, `c back` outlives both. `t`, `d` and `c` work there too, and the strip keeps its height when you switch.
+the same Mochis and trophy column, with `q close`, `t trophies`, `d needs you (N)`, `g crew`, `c log` and `w today` after `● live 3s` in the title bar. The title there leaves out `needs you`, since `d needs you (N)` says it on the same line.
+When the bar is tight, the least important part goes first: `w`, then `c`, then `M on mates`, then `g`, then `landed today`, then `t`, then `needs you`, then `d`. `⚓ N aboard`, `+N more` and `q close` always stay. With something waiting, `d` outlives `t`; with the log or the crew view open, `c back` or `g back` outlives both. `t`, `d`, `c` and `g` work there too, and the strip keeps its height when you switch.
 The strip needs 13 rows, plus 11 per further row. It redraws when the pane is resized.
 
 ## Config
@@ -86,6 +88,8 @@ The Firstmate home is read from, in order:
 1. the `FM_HOME` environment variable
 2. an `FM_HOME=/path` line in `$(herdr plugin config-dir firstmate.pet)/config`
 3. `~/Documents/firstmate`
+
+**Remote reads:** set `PET_REMOTE=0` (environment, or a line in the same config file) to make no remote read at all: no `bin/fm-on.sh` runs, no network is used, and second mates show only what their routed status log says.
 
 **Animation:** each Mochi moves a little, two frames per mood, about twice a second: busy and asleep breathe (asleep at half speed),
 calling jumps, training and party bounce, sick shivers. Neighbours move out of step.
@@ -97,9 +101,10 @@ With eight animated Mochis the pane used about 0.4% of one CPU core, measured ov
 | key | action |
 |---|---|
 | `t` | toggle the trophy room (the Mochis come back on the next `t`) |
-| `a` / `s` | previous / next page of the trophy room or the log (only when it has more than one) |
+| `a` / `s` | previous / next page of the trophy room, the log or the crew view (only when it has more than one) |
 | `d` | toggle what needs you: decisions, blockers and reviews (the Mochis come back on the next `d`) |
 | `c` | toggle the captain's log (the Mochis come back on the next `c`) |
+| `g` | toggle the crew view: each second mate's crew (the Mochis come back on the next `g`). |
 | `w` | switch the trophy column and room between this week (the default; calendar week from Monday, local time) and today; in the week the room shows each merge as `Mon 14:05` |
 | `r` | redraw |
 | `q` | close |
@@ -146,12 +151,15 @@ Every 3 seconds, for each `state/<id>.meta` in the Firstmate home, it reads:
   A missing file, blank or malformed lines, and unknown events or members are ignored.
   A truncated file starts the trophies over.
 
-For each worker that isn't merged or partying (a second mate is never asked) it also asks Firstmate whether its no-mistakes review pipeline is the current step, by running the home's read-only `bin/fm-crew-state.sh <id>` (with `FM_HOME` set to the home, and `FM_CREW_STATE_NO_FORGE=1` so it skips its forge read).
+For each worker that isn't merged or partying (a second mate is not asked this) it also asks Firstmate whether its no-mistakes review pipeline is the current step, by running the home's read-only `bin/fm-crew-state.sh <id>` (with `FM_HOME` set to the home, and `FM_CREW_STATE_NO_FORGE=1` so it skips its forge read).
 That takes about a second, so it runs on a background thread and the poll never waits for it (`--once` waits, to print a settled frame): the answer is kept in memory for 15 seconds, then asked again while the old one still shows. A missing script, a non-zero exit, a run over 10 seconds, any other error, or an `unknown` answer counts as no answer, and the mood comes from the status line alone (see Rules).
+
+For each second mate whose meta has a `remote_host=` (unless `PET_REMOTE=0`) it also reads that mate's own published `state/home-summary.json` (schema `fm-secondmate-home-summary.v1`: its active children with state and source, endpoints, queued work), by running the home's `bin/fm-on.sh <id> fm-remote-file.sh get state/home-summary.json 262144` with `FM_HOME` set. That is Firstmate's own read-only, path-confined reader, the same call `fm-fleet-snapshot.sh` makes for every remote home; it stages a job record in the mate's account like any Firstmate remote read.
+It runs on a background thread, once a minute per mate (the first one right away), so a poll and the UI never wait on it (`--once` waits). It runs in its own session, so it has no terminal and ssh can never prompt over the pane, and it is killed after 10 seconds. The last valid answer stays in memory; nothing is cached on disk. A missing script, a non-zero exit, a timeout, output that is not that summary (wrong schema, bad JSON) or any other error counts as a failed read.
 
 For the main session it reads the `agent_status` of the Herdr pane whose cwd is the Firstmate home, from `herdr pane list` (once every 3 seconds, the same poll).
 
-It never reads pane contents and never writes under the Firstmate home itself. It runs two Firstmate scripts: the read-only `bin/fm-crew-state.sh <id>` above, and `bin/fm-inbox.sh note`, only when you press `f` on an answer (see Answering); that script saves the note in the home's inbox. It runs no other `bin/fm-*`.
+It never reads pane contents and never writes under the Firstmate home itself. It runs three Firstmate scripts: the read-only `bin/fm-crew-state.sh <id>` above, `bin/fm-on.sh <id> fm-remote-file.sh get state/home-summary.json` for each remote second mate once a minute (read-only; `PET_REMOTE=0` stops it), and `bin/fm-inbox.sh note`, only when you press `f` on an answer (see Answering); that script saves the note in the home's inbox. It runs no other `bin/fm-*`. Remote text (a mate's summary, its log) is stripped of control characters and braces before it is drawn.
 Only `--pin`, the pinned strip and the poll's `pane list` call Herdr.
 `--pin` calls `pane list`, `workspace list`, `pane process-info`, `plugin pane open`, `pane swap`, and `pane close` for a restored shell.
 To put focus back it calls `workspace focus`, `tab focus`, `pane neighbor` or `pane focus`.
@@ -185,8 +193,8 @@ Its mood comes from that pane's `agent_status`, not from status files:
 
 It has no hearts (the line reads `main session`), no accessory rotation (always the collar).
 
-**Second mates:** a `state/<id>.meta` with `kind=secondmate` is drawn as a second mate, not a worker. It reads that home's local files (its meta and its whole routed status log).
-It sits after the main session and before the workers, labelled by its id (`2 mini`) over its `remote_host` (`second mate` when the meta has none), with `2nd mate` as its age. It has one fixed look, magenta with a cyan collar, so it is never mistaken for a project's colour and takes no accessory from the project cycle. It counts toward the eight, but not toward `aboard`, and it is never credited a trophy (its `project=` is its remote home, not a project).
+**Second mates:** a `state/<id>.meta` with `kind=secondmate` is drawn as a second mate, not a worker. It reads that home's local files (its meta and its whole routed status log) and, when it has a `remote_host=` and `PET_REMOTE` is not 0, the mate's published crew summary.
+It sits after the main session and before the workers, labelled by its id (`2 mini`) over its `remote_host` (`second mate` when the meta has none; see below for the crew), with `2nd mate` as its age. It has one fixed look, magenta with a cyan collar, so it is never mistaken for a project's colour and takes no accessory from the project cycle. It counts toward the eight, but not toward `aboard`, and it is never credited a trophy (its `project=` is its remote home, not a project).
 It never says `building` or `investigating`, never shows `PR ready!` or `report ready!`, and never parties.
 
 What it has open is the whole log folded per key, the way Firstmate folds it, not its newest line: a bare `needs-decision` / `blocked` line is key `default`, `[key=x]` names its own, `resolved [key=x]` (or `captain-held`) closes only `x`, asking again replaces the earlier ask, and no other line (`done`, `failed`, `working`, `paused`, `note`) closes anything. So a decision from last week survives any number of later lines. A key may sit after the verb (`needs-decision [key=x]:`) or at the head of the note (`needs-decision: [key=x] …`), and Firstmate's unbracketed `corr=<hex>` token after the verb is accepted and left out of the card text.
@@ -198,6 +206,18 @@ Each open key is one card in the needs-you view, headed by the mate's id and the
 | an open `blocked` key, no open decision | sick | blocked, a card each |
 | only `captain-hold-*` relays open | asleep | `N on hold`; a card each, `on hold`, at the end of the needs-you view; the mate never calls or drains hearts for them |
 | nothing open (however long quiet) | asleep | idle, `second mate`; never `silent Nh`, as a quiet second mate is healthy |
+
+**A mate's crew** comes from its published summary (see What it reads). Treat `valid: false` as partial: its active children and endpoints are still trusted, as `fm-fleet-snapshot.sh` does, and the crew view adds `partial` to its header. The warden's labels:
+
+| line | shows |
+|---|---|
+| second | `mac-mini · 10 crew` (the mate's children that are not done); `mac-mini · crew ?` until a first read works |
+| last | the crew at a glance, `2 reviewing · 3 parked`, then `N queued` and `N on hold`, cut at the cell's width by dropping the least important part. When the summary is over 10 minutes old, `as of 2d · 3 on hold` (`2d old · …` when the long form does not fit); when the last read failed, `unreachable`. A calling or blocked mate keeps its `"3 need you!"` / `blocked` here |
+| title | `⚓ N aboard · M on mates`, M the sum of the crews (left out when nobody is aboard) |
+
+A child is `reviewing` when its source is `run-step` (its no-mistakes pipeline is its current step, as for a local worker), otherwise its state: `working`, `parked`, `done`.
+Staleness is shown as `as of 7m`, `5h` or `2d`, from the summary's own `generated_epoch`, never as an error: an idle home publishes only while a watcher runs, so its summary can be days old. When a read fails, the last good data stays, marked `unreachable` (`as of 7m · unreachable`, rows dimmed); with no good read yet it shows `crew ?` and the mate behaves as the log alone says. `PET_REMOTE=0` shows no crew at all (`crew not read · PET_REMOTE=0`).
+`g` opens the crew view: `crew · 2 mates · 10 aboard`, then per mate a header (`mini · mac-mini · as of 1m`), its children as `● reviewing  mapa-store-settings  mapa: store settings revamp` (state, id, title or what it is doing; finished ones on one `done` line), and the queued and on-hold counts. An idle home reads `nobody aboard · 4 queued · 3 on hold`. `a` / `s` page when it does not fit.
 
 **Hunger:** five solid hearts (●, hollow ○ when lost), then `fed` or `waiting 25m` (just `4d 13h` when the word would not fit the cell). They drain by one every 10 minutes, and only while the worker is calling (waiting on you). A new handled inbox message fills them again. That covers your prompts and Firstmate's, including while you are away. A worker that stops calling is also full again. Nothing else drains hunger.
 

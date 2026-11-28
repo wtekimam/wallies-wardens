@@ -528,9 +528,9 @@ class Keys(unittest.TestCase):
 
     def test_every_hint_is_a_left_hand_key(self):
         ws = [pet.main_worker(dict(agent_status="blocked"))]
-        bars = [pet.TAG.sub("", l) for view in (None, "t", "d", "c") for l in (pet.render(ws, [], 240, view=view)[-2], pet.render_strip(ws, [], 240, view=view)[0])]
-        keys = {k for b in bars for k in re.findall(r"(?:^|  |· )([a-z]) (?:trophies|needs you|log|week|today|redraw|close|back|prev|next)", b)}
-        self.assertEqual(keys, set("qtdcwr"))
+        bars = [pet.TAG.sub("", l) for view in (None, "t", "d", "c", "g") for l in (pet.render(ws, [], 240, view=view)[-2], pet.render_strip(ws, [], 240, view=view)[0])]
+        keys = {k for b in bars for k in re.findall(r"(?:^|  |· )([a-z]) (?:trophies|needs you|log|crew|week|today|redraw|close|back|prev|next)", b)}
+        self.assertEqual(keys, set("qtdcgwr"))
         self.assertTrue(keys <= self.LEFT)
         self.assertIn("c log", bars[0])
         pages = pet.TAG.sub("", pet.page_keys(0, 2))
@@ -1220,6 +1220,318 @@ class MateFold(unittest.TestCase):  # slice A: a second mate's whole routed log,
         w = self.m(lines=["needs-decision [key=k]: hi \x1b]8;;http://evil\x07 {>http://evil.example/x} {#ff0000}red{/}"])
         t = w["decisions"][0]["text"]
         self.assertNotRegex(t, r"[\x00-\x1f{}]")
+
+def summary(gen=NOW - 60, valid=True, active=(), endpoints=(), queued=0, **extra):
+    return json.dumps(dict(schema=pet.SUMMARY_SCHEMA, generated_epoch=gen, valid=valid, active_children=list(active), endpoints=list(endpoints), queued=[], counts=dict(queued=queued), **extra))
+
+BUSY = [dict(id="mapa-store-settings", state="working", source="run-step", name="mapa: store settings revamp", doing="validating (running)"),
+        dict(id="sbmail-invoices", state="working", source="pane", name="sbmail: unexplained invoices", doing="building")]
+ENDS = [dict(id="mapa-store-settings", state="working", source="run-step"), dict(id="sbmail-invoices", state="working", source="pane"),
+        dict(id="weko-prototype", state="parked", source="child-state"), dict(id="v1.6", state="done", source="child-state")]
+
+class RemoteCrew(unittest.TestCase):  # slice B: fm-on.sh is stubbed (subprocess.run's stand-in); no real transport runs
+    def setUp(self):
+        self.h = Home()
+        os.makedirs(os.path.join(self.h.root, "bin"))
+        self.script = os.path.join(self.h.root, "bin", "fm-on.sh")
+        with open(self.script, "w") as f: f.write("#!/bin/sh\nexit 1\n")  # only its presence counts: run is stubbed
+        os.chmod(self.script, 0o755)
+    def tearDown(self): self.h.tmp.cleanup()
+
+    def mate(self, wid="mini", host="mac-mini", lines=()):
+        with open(os.path.join(self.h.state, wid + ".meta"), "w") as f:
+            f.write(f"project=/Users/x/firstmate-remote\nkind=secondmate\n" + (f"remote_host={host}\n" if host else ""))
+        if lines:
+            with open(os.path.join(self.h.state, wid + ".status"), "w") as f: f.write("".join(l + "\n" for l in lines))
+
+    def stub(self, out, code=0, calls=None):
+        def run(cmd, **kw):
+            if calls is not None: calls.append((cmd, kw))
+            if isinstance(out, Exception): raise out
+            o = out(cmd) if callable(out) else out
+            return subprocess.CompletedProcess(cmd, code, o, "")
+        return run
+
+    def poll(self, run, now=NOW, ms=None, mates=("mini",)):
+        for m in mates: self.mate(m) if not os.path.exists(os.path.join(self.h.state, m + ".meta")) else None
+        ms = ms or pet.MateSummary(self.h.root, run, wait=True)
+        return pet.Pet(self.h.root, remote=ms), ms
+
+    def text(self, lines): return [pet.TAG.sub("", l) for l in lines]
+
+    # -- the read itself
+    def test_command_session_timeout_and_env(self):
+        calls = []
+        p, _ = self.poll(self.stub(summary(active=BUSY), calls=calls))
+        p.poll(NOW)
+        (cmd, kw), = calls
+        self.assertEqual(cmd, [self.script, "mini", "fm-remote-file.sh", "get", "state/home-summary.json", "262144"])
+        self.assertEqual((kw["start_new_session"], kw["timeout"], kw["env"]["FM_HOME"], kw["stdin"]), (True, 10, self.h.root, subprocess.DEVNULL))
+
+    def test_only_remote_second_mates_are_read(self):
+        calls = []
+        self.mate("local", host=""); self.h.worker("demo-a", lines=[f"working [at={NOW}]: go"])
+        p, _ = self.poll(self.stub(summary(), calls=calls), mates=("mini", "local"))
+        ws = p.poll(NOW)
+        self.assertEqual([c[0][1] for c in calls], ["mini"])
+        local = next(w for w in ws if w["id"] == "local")
+        self.assertEqual((local["crew"]["status"], "line2" in local), ("off", False))
+
+    def test_summary_crew_labels(self):
+        p, _ = self.poll(self.stub(summary(active=BUSY, endpoints=ENDS, queued=2)))
+        w = p.poll(NOW)[0]
+        self.assertEqual((w["line2"], w["crew_n"], w["sub"]), ("mac-mini · 3 crew", 3, "1 reviewing"))  # "1 reviewing · 1 working · 1 parked, 2 queued" is longer than a cell: the least important parts go
+        self.assertTrue(all(pet.vis(l) <= pet.CW for l in pet.cell(1, w)))
+        out = "\n".join(self.text(pet.render_strip([w], [], 120)))
+        self.assertIn("mac-mini · 3 crew", out); self.assertIn("⚓ 0 aboard · 3 on mates", out)
+        self.assertIn("3 on mates", "\n".join(self.text(pet.render([w], []))))
+
+    def test_glance_forms(self):
+        g = lambda parts, secs, fresh=True, un=False: pet.glance(parts, secs, fresh, un, pet.CW - 1)
+        self.assertEqual(g(["1 parked", "5 held"], 30), "1 parked · 5 held")
+        self.assertEqual(g(["2 reviewing", "3 parked"], 30), "2 reviewing")  # 22 columns do not fit 18: the least important part goes
+        self.assertEqual(g(["3 on hold"], 2 * 86400, False), "2d old · 3 on hold")  # "as of 2d · 3 on hold" is 20
+        self.assertEqual(g(["1 parked"], 400, False), "6m old · 1 parked")
+        self.assertEqual(g([], 2 * 86400, False), "as of 2d")
+        self.assertEqual(g(["3 on hold"], 400, False, True), "unreachable")
+        self.assertEqual(g([], 30), "idle")
+
+    def test_idle_home_shows_age_and_holds(self):
+        self.mate("personal", lines=[f"needs-decision [key=captain-hold-g{i}] [at={NOW - 9000}]: rule" for i in range(3)])
+        p, _ = self.poll(self.stub(summary(gen=NOW - 2 * 86400 - 300, queued=4)), mates=("personal",))
+        w = p.poll(NOW)[0]
+        self.assertEqual((w["line2"], w["sub"], w["mood"]), ("mac-mini · 0 crew", "as of 2d", "asleep"))  # 4 queued · 3 on hold cannot fit beside it
+        self.assertEqual(self.text(pet.cell(1, w))[-1].strip(), "as of 2d")
+        self.assertNotIn("on mates", pet.TAG.sub("", pet.render_strip([w], [])[0]))  # nobody aboard: no "0 on mates"
+        crew = "\n".join(self.text(pet.crew_room([w], 11, 78)))
+        self.assertIn("personal · mac-mini · as of 2d", crew); self.assertIn("nobody aboard · 4 queued · 3 on hold", crew)
+
+    def test_valid_false_is_partial_but_trusted(self):
+        p, _ = self.poll(self.stub(summary(valid=False, active=BUSY, endpoints=ENDS, reason="in-flight backlog item has terminal child state")))
+        w = p.poll(NOW)[0]
+        self.assertEqual((w["crew_n"], w["crew"]["status"], w["crew"]["partial"]), (3, "ok", True))
+        self.assertIn("partial", "\n".join(self.text(pet.crew_room([w], 11, 78))))
+
+    def test_children_state_title_and_doing(self):
+        p, _ = self.poll(self.stub(summary(active=BUSY, endpoints=ENDS)))
+        w = p.poll(NOW)[0]
+        self.assertEqual([(k["id"], k["state"]) for k in w["crew"]["children"]],
+                         [("mapa-store-settings", "reviewing"), ("sbmail-invoices", "working"), ("weko-prototype", "parked"), ("v1.6", "done")])
+        text = "\n".join(self.text(pet.crew_room([w], 11, 78)))
+        self.assertRegex(text, r"● reviewing\s+mapa-store-settings\s+mapa: store settings revamp")
+        self.assertRegex(text, r"● parked\s+weko-prototype"); self.assertRegex(text, r"● done\s+v1\.6")
+        self.assertIn("mini · mac-mini · as of 1m", text)
+
+    # -- failures
+    def test_failure_with_no_good_read_says_crew_unknown_and_falls_back_to_the_log(self):
+        self.mate("mini", lines=[f"needs-decision [key=k] [at={NOW - 100}]: A or B"])
+        for run in (self.stub("", code=255), self.stub(subprocess.TimeoutExpired("fm-on.sh", 10)), self.stub("not json {"), self.stub(OSError("gone")),
+                    self.stub(json.dumps(dict(schema="other", generated_epoch=NOW, active_children=[]))), self.stub(json.dumps(dict(schema=pet.SUMMARY_SCHEMA, generated_epoch=NOW, active_children="x"))),
+                    self.stub(summary(gen="soon")), self.stub("[1]"), self.stub("null")):
+            p, _ = self.poll(run)
+            w = p.poll(NOW)[0]
+            self.assertEqual((w["line2"], w["crew"]["status"], w["mood"], w["bubble"], len(w["decisions"])), ("mac-mini · crew ?", "unknown", "calling", "your call!", 1))
+            self.assertNotIn("crew_n", w)
+            self.assertIn("crew ?", "\n".join(self.text(pet.crew_room([w], 11, 78))))
+
+    def test_failure_keeps_the_last_good_data_marked_unreachable(self):
+        answers = [summary(gen=NOW - 30, active=BUSY, endpoints=ENDS), None]
+        def run(cmd, **kw):
+            a = answers[0] if len(answers) == 1 or answers.pop(0) else None
+            return subprocess.CompletedProcess(cmd, 0 if a else 255, a or "", "")
+        calls = iter([summary(gen=NOW - 30, active=BUSY, endpoints=ENDS)])
+        ms = pet.MateSummary(self.h.root, lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, next(calls), ""), wait=True)
+        p, _ = self.poll(None, ms=ms)
+        self.assertEqual(p.poll(NOW)[0]["crew"]["status"], "ok")
+        ms.run = self.stub("", code=255)
+        w = p.poll(NOW + 7 * 60)[0]
+        self.assertEqual((w["crew"]["status"], w["crew_n"], w["line2"], w["sub"]), ("unreachable", 3, "mac-mini · 3 crew", "unreachable"))
+        text = "\n".join(self.text(pet.crew_room([w], 11, 78)))
+        self.assertIn("mini · mac-mini · as of 7m · unreachable", text); self.assertIn("mapa-store-settings", text)
+        ms.run = self.stub(summary(gen=NOW + 7 * 60, active=[]))  # it comes back
+        w = p.poll(NOW + 14 * 60)[0]
+        self.assertEqual((w["crew"]["status"], w["crew_n"]), ("ok", 0))
+
+    def test_a_new_answer_is_asked_for_only_every_minute(self):
+        calls = []
+        p, ms = self.poll(self.stub(summary(), calls=calls))
+        for t in (0, 3, 30, 59): p.poll(NOW + t)
+        self.assertEqual(len(calls), 1)
+        p.poll(NOW + 60); p.poll(NOW + 63)
+        self.assertEqual(len(calls), 2)
+
+    def test_the_poll_never_waits_for_the_read(self):
+        started, release, done = threading.Event(), threading.Event(), []
+        def run(cmd, **kw):
+            started.set(); release.wait(5)
+            return subprocess.CompletedProcess(cmd, 0, summary(active=BUSY), "")
+        self.mate("mini")
+        ms = pet.MateSummary(self.h.root, run)  # background: the real mode
+        p = pet.Pet(self.h.root, remote=ms)
+        t0 = time.time(); w = p.poll(NOW)[0]
+        self.assertLess(time.time() - t0, 1)
+        self.assertEqual((w["line2"], w["crew"]["status"]), ("mac-mini · crew ?", "unknown"))
+        self.assertTrue(started.wait(2))
+        p.poll(NOW + 1)  # still asking: no second read is started
+        release.set()
+        for _ in range(100):
+            if ms.recs.get("mini"): break
+            time.sleep(0.02)
+        self.assertEqual(p.poll(NOW + 2)[0]["crew"]["status"], "ok")
+
+    def test_missing_script_is_no_answer(self):
+        os.remove(self.script)
+        calls = []
+        p, _ = self.poll(self.stub(summary(), calls=calls))
+        self.assertEqual((calls, p.poll(NOW)[0]["line2"]), ([], "mac-mini · crew ?"))
+
+    def test_mates_that_leave_are_forgotten(self):
+        p, ms = self.poll(self.stub(summary()))
+        p.poll(NOW)
+        self.assertIn("mini", ms.recs)
+        os.remove(os.path.join(self.h.state, "mini.meta"))
+        p.poll(NOW + 1)
+        self.assertEqual(ms.recs, {})
+
+    def test_remote_text_is_cleaned(self):
+        evil = [dict(id="x", state="working", source="pane", name="hi \x1b]8;;http://e\x07 {>http://e/x}{#ff0000}", doing="y")]
+        p, _ = self.poll(self.stub(summary(active=evil)))
+        w = p.poll(NOW)[0]
+        text = "\n".join(pet.to_ansi(l) for l in pet.crew_room([w], 11, 78))
+        self.assertNotIn("\x1b]8;;http", text); self.assertNotIn("\x07", text)
+        self.assertNotRegex(w["crew"]["children"][0]["title"], r"[\x00-\x1f{}]")
+
+    # -- PET_REMOTE
+    def fake_fm_on(self, marker):
+        with open(self.script, "w") as f: f.write(f"#!/bin/sh\necho \"$@\" >> '{marker}'\ncat <<'EOF'\n{summary(active=BUSY, endpoints=ENDS)}\nEOF\n")
+
+    def run_once(self, remote):
+        import contextlib, io
+        env = {"FM_HOME": self.h.root, "HERDR_BIN_PATH": "/nonexistent/herdr", "PET_REMOTE": remote, "HERDR_PLUGIN_CONFIG_DIR": ""}
+        buf = io.StringIO()
+        with mock.patch.dict(os.environ, env), contextlib.redirect_stdout(buf): self.assertEqual(pet.main(["--once", "--strip"]), 0)
+        return pet.TAG.sub("", re.sub(r"\x1b\[[0-9;]*m|\x1b\]8;;[^\x1b]*\x1b\\", "", buf.getvalue()))
+
+    def test_pet_remote_zero_makes_no_remote_read_at_all(self):
+        marker = os.path.join(self.h.root, "marker")
+        self.fake_fm_on(marker); self.mate("mini")
+        out = self.run_once("0")
+        self.assertFalse(os.path.exists(marker))
+        self.assertNotIn("crew ?", out); self.assertNotRegex(out, r"· \d+ crew"); self.assertIn("mac-mini", out)
+        for off in ("off", "no", "false", "OFF"): self.assertFalse(self.run_once_remote_flag(off))
+        self.assertTrue(self.run_once_remote_flag("1"))
+
+    def run_once_remote_flag(self, v):
+        with mock.patch.dict(os.environ, {"PET_REMOTE": v}): return pet.remote()
+
+    def test_default_reads_through_the_stub_script_in_the_home(self):
+        marker = os.path.join(self.h.root, "marker")
+        self.fake_fm_on(marker); self.mate("mini")
+        out = self.run_once("1")
+        self.assertIn("mac-mini · 3 crew", out)
+        with open(marker) as f: self.assertEqual(f.read().strip(), "mini fm-remote-file.sh get state/home-summary.json 262144")
+
+    def test_real_runner_kills_the_whole_group_on_timeout(self):
+        pidfile = os.path.join(self.h.root, "child.pid")
+        t0 = time.time()
+        with self.assertRaises(subprocess.TimeoutExpired): pet.run_group(["sh", "-c", f"sleep 30 & echo $! > '{pidfile}'; wait"], timeout=0.5, env=dict(os.environ))
+        self.assertLess(time.time() - t0, 5)
+        time.sleep(0.2)
+        with open(pidfile) as f: pid = int(f.read())
+        with self.assertRaises(ProcessLookupError): os.kill(pid, 0)  # the grandchild went with it
+        r = pet.run_group(["sh", "-c", "echo hi; tty >&2 || true"], timeout=5, env=dict(os.environ))
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, b"hi"))
+
+class CrewScreen(unittest.TestCase):
+    def warden(self, name, host="mac-mini", **crew):
+        w = pet.read_secondmate(name, {"remote_host": host} if host else {}, (), NOW, NOW)
+        w["crew"] = dict(dict(status="ok", children=[], queued=0, holds=0, secs=60, partial=False), **crew)
+        w["crew_n"] = len([k for k in w["crew"]["children"] if k["state"] != "done"])
+        return w
+
+    def mates(self, n_kids=3):
+        kids = [dict(id=f"task-{j}", state="working", title=f"title {j}", doing="d") for j in range(n_kids)]
+        return [self.warden("mini", children=kids), self.warden("personal", queued=1)]
+
+    def test_screen_replaces_the_mochis_with_a_full_frame_in_both_layouts(self):
+        ws = self.mates()
+        for width in (80, 120):
+            for lay in (pet.render, pet.render_strip):
+                out = lay(ws, [], width, view="g")
+                self.assertTrue(all(pet.vis(l) == max(width, pet.W) for l in out), lay)
+                text = "\n".join(pet.TAG.sub("", l) for l in out)
+                self.assertIn("crew · two mates · 3 aboard", text); self.assertIn("g back", text)
+                self.assertNotIn("trophies ·", "\n".join(pet.TAG.sub("", l) for l in out[1:]))  # the trophy column is gone from the rows
+        self.assertEqual(len(pet.render_strip(ws, [], view="g")), len(pet.render_strip(ws, [])))  # the strip keeps its height
+
+    def test_hint_in_both_bars_and_it_is_a_left_hand_key(self):
+        for lay, i in ((pet.render, -2), (pet.render_strip, 0)):
+            self.assertIn("g crew", pet.TAG.sub("", lay(self.mates(), [], 160)[i]))
+        self.assertIn("g", Keys.LEFT)
+
+    def test_strip_keeps_the_crew_hint_on_a_tight_bar_before_the_log(self):
+        bar = pet.TAG.sub("", pet.render_strip(self.mates(), [], 80)[0])
+        self.assertIn("g crew", bar)
+        self.assertEqual(pet.vis(pet.render_strip(self.mates(), [], 80)[0]), 80)
+        self.assertIn("g back", pet.TAG.sub("", pet.render_strip(self.mates(), [], 80, view="g")[0]))
+
+    def test_idle_home_says_nobody_aboard(self):
+        w = self.mates()[1]
+        text = "\n".join(pet.TAG.sub("", l) for l in pet.crew_room([w], 11, 78))
+        self.assertIn("nobody aboard · 1 queued", text)
+
+    def test_unreachable_off_and_unknown_headers(self):
+        a, b = self.mates()
+        a["crew"].update(status="unreachable", secs=7 * 60)
+        b["crew"].update(status="unknown")
+        c, d = self.warden("loc", host="", status="off"), self.warden("off", status="off")
+        text = "\n".join(pet.TAG.sub("", l) for l in pet.crew_room([a, b, c, d], 15, 78))
+        self.assertIn("mini · mac-mini · as of 7m · unreachable", text); self.assertIn("personal · mac-mini · crew ?", text)
+        self.assertIn("loc · second mate · no remote home", text); self.assertIn("off · mac-mini · crew not read · PET_REMOTE=0", text)
+        self.assertIn(pet.HEART.lstrip("#"), "".join(pet.crew_room([a], 11, 78)))  # "unreachable" is in the alarm colour
+        self.assertEqual(pet.TAG.sub("", pet.crew_room([], 11, 60)[0]).strip(), "crew · no second mates")
+
+    def test_pages_when_the_crew_does_not_fit(self):
+        ws = self.mates(14)
+        pages = pet.crew_pages(ws, 11, 78)
+        self.assertGreater(len(pages), 1)
+        self.assertTrue(all(len(p) <= 10 for p in pages))
+        self.assertIn("page 1/", pet.TAG.sub("", pet.crew_room(ws, 11, 78)[0]))
+        self.assertIn("page 2/", pet.TAG.sub("", pet.crew_room(ws, 11, 78, 1)[0]))
+        for p in pages: self.assertFalse(len(p) == 1 and not p[0].startswith("  "), "a mate's header alone on a page")
+        self.assertEqual(sum("task-" in pet.TAG.sub("", l) for p in pages for l in p), 14)
+
+    def test_the_g_key_opens_and_closes_the_screen_in_the_live_pane(self):
+        import pty, select, fcntl, termios, struct, signal
+        tmp = tempfile.TemporaryDirectory(); self.addCleanup(tmp.cleanup)
+        os.makedirs(os.path.join(tmp.name, "state"))
+        with open(os.path.join(tmp.name, "state", "mini.meta"), "w") as f: f.write("kind=secondmate\nproject=/x\n")
+        m, sl = pty.openpty()
+        fcntl.ioctl(sl, termios.TIOCSWINSZ, struct.pack("HHHH", 14, 90, 0, 0))
+        env = {**os.environ, "FM_HOME": tmp.name, "PET_REMOTE": "0", "PET_ANIMATE": "0", "HERDR_BIN_PATH": "/nonexistent/herdr", "HERDR_PLUGIN_CONFIG_DIR": ""}
+        p = subprocess.Popen([sys.executable, os.path.join(os.path.dirname(os.path.abspath(pet.__file__)), "pet.py")], stdin=sl, stdout=sl, stderr=sl, env=env, start_new_session=True)
+        os.close(sl)
+        self.addCleanup(lambda: (p.poll() is None and p.kill(), os.close(m)))
+        def until(needle, timeout=8):
+            buf, end = b"", time.time() + timeout
+            while time.time() < end:
+                if select.select([m], [], [], 0.2)[0]:
+                    try: buf += os.read(m, 65536)
+                    except OSError: break
+                    if needle in re.sub(rb"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x1b]*\x1b\\", b"", buf): return True
+            return False
+        self.assertTrue(until(b"g crew"))
+        os.write(m, b"g")
+        self.assertTrue(until(b"crew \xc2\xb7 one mate"))
+        os.write(m, b"g")
+        self.assertTrue(until(b"g crew"))
+        os.write(m, b"q")
+        end = time.time() + 8
+        while p.poll() is None and time.time() < end:  # keep draining the pty, or the pane's exit blocks on its own output
+            if select.select([m], [], [], 0.1)[0]:
+                try: os.read(m, 65536)
+                except OSError: break
+        self.assertEqual(p.poll(), 0)
 
 class Strip(unittest.TestCase):
     def setUp(self): self.h = Home()
